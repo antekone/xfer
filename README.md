@@ -46,7 +46,7 @@ list connected AFC devices and their URLs. A bookmark can refer to a device:
 
 ```toml
 [iphone]
-url = "afc://00008110-001615E11186401E"
+url = "afc://00008110-001234567890001E"
 ```
 
 Use `bookmark edit` to add it, then `open iphone`. You can also use the AFC
@@ -268,7 +268,7 @@ For implementation and IPC details, see [docs/ipc.md](docs/ipc.md).
 
 ## Publishing a release
 
-Push a tag such as `v0.3.0` to trigger the release workflow. It runs the test
+Push a tag such as `v0.4.0` to trigger the release workflow. It runs the test
 suite on Linux, macOS, and FreeBSD before building archives containing the
 binary and manual. If the tests and builds pass, it publishes the archives along with a PDF
 manual, SHA-256 checksums and automatically generated release notes. Some
@@ -277,8 +277,8 @@ integration tests skip when their external test servers are unavailable.
 For example:
 
 ```sh
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 ## License

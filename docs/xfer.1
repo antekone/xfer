@@ -1,4 +1,4 @@
-.TH XFER 1 "" "xfer 0.3.0" "General Commands Manual"
+.TH XFER 1 "" "xfer 0.4.0" "General Commands Manual"
 .SH NAME
 xfer \- interactive remote file transfer client
 .SH SYNOPSIS
@@ -640,8 +640,9 @@ may be
 .BR s3 ,
 .BR sftp ,
 .BR smb ,
+.BR webdav ,
 or
-.BR webdav .
+.BR afc .
 When omitted, the type is inferred from the URL and S3-specific fields.
 Unknown fields are rejected.
 .PP
@@ -662,6 +663,9 @@ api = 's3v4'
 
 [home]
 url = 'sftp://alice@sftp.example.net/home/alice'
+
+[iphone]
+url = 'afc://00008110-001234567890001E'
 
 [nas]
 url = 'smb://nas.example.net/Documents'
@@ -796,6 +800,22 @@ xfer[sftp:/home/alice/]> get report.pdf
 xfer[sftp:/home/alice/]> put local-notes.txt
 .RE
 .fi
+.PP
+Find an iPhone, connect to it, and list the newest files first:
+.PP
+.nf
+.RS
+xfer> devices
+xfer> open afc://00008110-001234567890001E
+xfer[afc:/]> cd DCIM
+xfer[afc:/DCIM]> ls -t
+.RE
+.fi
+.PP
+Use the device ID shown by
+.B devices
+in the URL or in a bookmark. When pairing is needed, unlock the phone, tap
+Trust, and enter its passcode. The connection uses the system usbmuxd service.
 .PP
 Resume a download and recursively copy a directory:
 .PP
