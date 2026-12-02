@@ -55,9 +55,19 @@ URL directly. If pairing is needed, xfer asks you to unlock the phone, tap
 The phone can sometimes be locked after pairing, but access depends on iOS
 and file protection settings.
 
-AFC exposes the media area, not the entire iPhone filesystem. App documents
-through House Arrest are not supported. An AFC directory listing does not
-promise that every entry is readable or writable. Upload and rename check
+AFC exposes the media area, not the entire iPhone filesystem. The virtual
+`/Apps` directory lists bundle IDs for user apps that report file sharing.
+Open `/Apps/<bundle-id>` to access an app's shared Documents through House
+Arrest. iOS controls access, so a listed app may still deny it.
+
+To use a different virtual directory name, set `afc:apps-directory` in
+`xfer.conf` (for example, `afc:apps-directory: Shared`) or run
+`set afc:apps-directory Shared` before connecting. Reconnect to apply a
+change. If the chosen name conflicts with a media-root entry, xfer refuses
+the connection; choose another name. App roots and the virtual directory
+cannot be removed. Renames cannot cross app or media boundaries.
+
+An AFC directory listing does not promise that every entry is readable or writable. Upload and rename check
 whether a destination exists, but AFC does not provide an atomic no-overwrite
 operation; do not modify the same destination concurrently from another app.
 On Linux, install and start usbmuxd and configure USB permissions. macOS and

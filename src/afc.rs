@@ -8,7 +8,7 @@
 //! Apple File Conduit over usbmuxd.
 use crate::{
     backend::{Backend, ConnectOptions, Connection},
-    core::Settings,
+    core::{SettingValue, Settings},
     error::NonRetryableError,
     listing::{Content, DirectoryInfo, FileInfo, ListingSink},
     transfer::{DownloadSink, RemoteFile},
@@ -17,6 +17,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use idevice::{
     afc::{errors::AfcError, opcode::AfcFopenMode, AfcClient},
+    house_arrest::HouseArrestClient,
+    installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     usbmuxd::{RawPacket, UsbmuxdAddr},
     IdeviceError, IdeviceService,
@@ -128,7 +130,13 @@ impl Backend for Afc {
     fn protocol(&self) -> &'static str {
         "afc"
     }
-    fn register_settings(&self, _: &mut Settings) {}
+    fn register_settings(&self, settings: &mut Settings) {
+        settings.register(
+            "afc:apps-directory",
+            SettingValue::Text("Apps".into()),
+            "Virtual root directory for app documents (reconnect to apply)",
+        );
+    }
     async fn connect(&self, options: ConnectOptions) -> Result<Box<dyn Connection>> {
         self.connect_inner(options, None).await
     }
@@ -153,6 +161,12 @@ impl Afc {
             .map(|b| b.url.as_str())
             .unwrap_or(&options.target);
         let udid = target(value)?;
+        let apps_directory = apps_directory(
+            options
+                .settings
+                .text("afc:apps-directory")
+                .unwrap_or("Apps"),
+        )?;
         let addr = UsbmuxdAddr::from_env_var().map_err(err)?;
         let mut mux = addr.connect(1).await.map_err(err)?;
         let devices = mux.get_devices().await.map_err(err)?;
@@ -197,8 +211,17 @@ impl Afc {
                 .expect("existing record has a connection result")
                 .map_err(err)?
         };
+        let mut client = client;
+        let names = client.list_dir("/").await.map_err(err)?;
+        if names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&apps_directory))
+        {
+            return Err(permanent(format!("AFC media root contains {apps_directory:?}; set afc:apps-directory to another name and reconnect")));
+        }
         drop(client);
         Ok(Box::new(AfcConnection {
+            apps_directory,
             provider,
             udid: device.udid,
             cwd: "/".into(),
@@ -207,13 +230,117 @@ impl Afc {
 }
 
 struct AfcConnection {
+    apps_directory: String,
     provider: idevice::provider::UsbmuxdProvider,
     udid: String,
     cwd: String,
 }
+fn apps_directory(value: &str) -> Result<String> {
+    if value.is_empty()
+        || matches!(value, "." | "..")
+        || value.contains('/')
+        || value.chars().any(char::is_control)
+    {
+        return Err(permanent("afc:apps-directory must be a non-empty directory name without '/' or control characters"));
+    }
+    Ok(value.to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Location<'a> {
+    Apps,
+    App { bundle: &'a str, path: String },
+    Media(&'a str),
+}
+fn location<'a>(apps: &str, path: &'a str) -> Location<'a> {
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let first = parts.next().unwrap_or("");
+    if !first.eq_ignore_ascii_case(apps) {
+        return Location::Media(path);
+    }
+    match parts.next() {
+        None | Some("") => Location::Apps,
+        Some(bundle) => {
+            let tail = parts.next().unwrap_or("");
+            let path = if tail.is_empty() {
+                "/Documents".to_owned()
+            } else {
+                format!("/Documents/{tail}")
+            };
+            Location::App { bundle, path }
+        }
+    }
+}
+fn virtual_directory(name: &str) -> Content {
+    Content::Directory(DirectoryInfo {
+        name: name.to_owned(),
+        modified: None,
+        size: None,
+        unix: None,
+    })
+}
 impl AfcConnection {
-    async fn client(&self) -> Result<AfcClient> {
+    async fn media_client(&self) -> Result<AfcClient> {
         AfcClient::connect(&self.provider).await.map_err(err)
+    }
+    async fn client_for(&self, resolved: &str) -> Result<(AfcClient, String)> {
+        match location(&self.apps_directory, resolved) {
+            Location::Media(path) => Ok((self.media_client().await?, path.to_owned())),
+            Location::Apps => Err(permanent("the virtual apps directory cannot be modified")),
+            Location::App { bundle, path } => {
+                let client = HouseArrestClient::connect(&self.provider)
+                    .await
+                    .map_err(err)?;
+                let afc = client.vend_documents(bundle).await.map_err(|e| {
+                    permanent(format!("cannot access shared documents for {bundle}: {e}"))
+                })?;
+                Ok((afc, path))
+            }
+        }
+    }
+    fn refuse_virtual_removal(&self, path: &str) -> Result<()> {
+        let protected = path == "/"
+            || match location(&self.apps_directory, path) {
+                Location::Apps => true,
+                Location::App { path, .. } => path == "/Documents",
+                Location::Media(_) => false,
+            };
+        if protected {
+            return Err(permanent(
+                "cannot modify an AFC virtual directory or app root",
+            ));
+        }
+        Ok(())
+    }
+    async fn apps(&self) -> Result<Vec<String>> {
+        let mut client = InstallationProxyClient::connect(&self.provider)
+            .await
+            .map_err(err)?;
+        let apps = client.get_apps(Some("User"), None).await.map_err(err)?;
+        let mut ids = apps
+            .into_iter()
+            .filter_map(|(id, info)| {
+                if info
+                    .as_dictionary()
+                    .and_then(|d| d.get("UIFileSharingEnabled"))
+                    .and_then(|v| v.as_boolean())
+                    != Some(true)
+                {
+                    return None;
+                }
+                if id.is_empty()
+                    || matches!(id.as_str(), "." | "..")
+                    || id.contains('/')
+                    || id.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                Some(id)
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 }
 fn metadata_info(name: String, info: &std::collections::HashMap<String, String>) -> Content {
@@ -266,18 +393,29 @@ impl Connection for AfcConnection {
     }
     async fn change_directory(&mut self, path: &str) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        self.client()
-            .await?
-            .list_dir(path.clone())
-            .await
-            .map_err(err)?;
+        match location(&self.apps_directory, &path) {
+            Location::Apps => {
+                self.apps().await?;
+            }
+            _ => {
+                let (mut client, inner) = self.client_for(&path).await?;
+                client.list_dir(inner).await.map_err(err)?;
+            }
+        }
         self.cwd = path;
         Ok(())
     }
     async fn list(&self, path: &str, output: &mut dyn ListingSink) -> Result<u64> {
         let path = resolve(&self.cwd, path)?;
-        let mut client = self.client().await?;
-        let info = client.get_file_info_raw(path.clone()).await.map_err(err)?;
+        if matches!(location(&self.apps_directory, &path), Location::Apps) {
+            let apps = self.apps().await?;
+            for id in &apps {
+                output.emit(virtual_directory(id))?;
+            }
+            return Ok(apps.len() as u64);
+        }
+        let (mut client, inner) = self.client_for(&path).await?;
+        let info = client.get_file_info_raw(inner.clone()).await.map_err(err)?;
         if info.get("st_ifmt").map(String::as_str) != Some("S_IFDIR") {
             output.emit_file(metadata_info(
                 path.rsplit('/').next().unwrap_or(&path).into(),
@@ -285,12 +423,24 @@ impl Connection for AfcConnection {
             ))?;
             return Ok(1);
         }
+        let entries = client.list_dir(inner.clone()).await.map_err(err)?;
+        if path == "/"
+            && entries
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&self.apps_directory))
+        {
+            return Err(permanent("AFC apps directory conflicts with a media directory; change afc:apps-directory and reconnect"));
+        }
         let mut count = 0;
-        for name in client.list_dir(path.clone()).await.map_err(err)? {
+        if path == "/" {
+            output.emit(virtual_directory(&self.apps_directory))?;
+            count += 1;
+        }
+        for name in entries {
             if name == "." || name == ".." {
                 continue;
             }
-            let item = format!("{}/{}", path.trim_end_matches('/'), name);
+            let item = format!("{}/{}", inner.trim_end_matches('/'), name);
             let info = client.get_file_info_raw(item).await.map_err(err)?;
             output.emit(metadata_info(name, &info))?;
             count += 1;
@@ -298,13 +448,9 @@ impl Connection for AfcConnection {
         Ok(count)
     }
     async fn stat_file(&self, path: &str) -> Result<RemoteFile> {
-        let info = self
-            .client()
-            .await?
-            .get_file_info_raw(resolve(&self.cwd, path)?)
-            .await
-            .map_err(err)?;
-        remote(&info)
+        let path = resolve(&self.cwd, path)?;
+        let (mut client, inner) = self.client_for(&path).await?;
+        remote(&client.get_file_info_raw(inner).await.map_err(err)?)
     }
     async fn download(
         &self,
@@ -314,7 +460,7 @@ impl Connection for AfcConnection {
         sink: &mut dyn DownloadSink,
     ) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let mut client = self.client().await?;
+        let (mut client, path) = self.client_for(&path).await?;
         let before = remote(&client.get_file_info_raw(path.clone()).await.map_err(err)?)?;
         if before.size != expected.size
             || before.revision != expected.revision
@@ -349,7 +495,7 @@ impl Connection for AfcConnection {
     }
     async fn upload(&self, local: &Path, path: &str, overwrite: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let mut client = self.client().await?;
+        let (mut client, path) = self.client_for(&path).await?;
         match client.get_file_info_raw(path.clone()).await {
             Ok(_) if !overwrite => return Err(permanent("AFC destination already exists")),
             Ok(info) if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") => {
@@ -383,12 +529,9 @@ impl Connection for AfcConnection {
         if resolved == "/" {
             return Err(permanent("cannot remove the AFC root"));
         }
-        let info = self
-            .client()
-            .await?
-            .get_file_info_raw(resolved)
-            .await
-            .map_err(err)?;
+        self.refuse_virtual_removal(&resolved)?;
+        let (mut client, inner) = self.client_for(&resolved).await?;
+        let info = client.get_file_info_raw(inner).await.map_err(err)?;
         if info.get("st_ifmt").map(String::as_str) == Some("S_IFLNK") {
             return Err(permanent("recursive rm refuses AFC symbolic links"));
         }
@@ -400,7 +543,8 @@ impl Connection for AfcConnection {
         if path == "/" {
             return Err(permanent("cannot remove the AFC root"));
         }
-        let mut client = self.client().await?;
+        self.refuse_virtual_removal(&path)?;
+        let (mut client, path) = self.client_for(&path).await?;
         let info = client.get_file_info_raw(path.clone()).await.map_err(err)?;
         if info.get("st_ifmt").map(String::as_str) != Some("S_IFDIR") {
             return Err(permanent("AFC path is not a directory"));
@@ -410,7 +554,8 @@ impl Connection for AfcConnection {
     async fn remove_file(&self, path: &str) -> Result<()> {
         crate::backend::validate_file_path(path)?;
         let path = resolve(&self.cwd, path)?;
-        let mut client = self.client().await?;
+        self.refuse_virtual_removal(&path)?;
+        let (mut client, path) = self.client_for(&path).await?;
         let info = client.get_file_info_raw(path.clone()).await.map_err(err)?;
         if info.get("st_ifmt").map(String::as_str) == Some("S_IFDIR") {
             return Err(permanent("AFC path is a directory"));
@@ -421,7 +566,26 @@ impl Connection for AfcConnection {
         crate::backend::validate_rename_paths(source, destination)?;
         let source = resolve(&self.cwd, source)?;
         let destination = resolve(&self.cwd, destination)?;
-        let mut client = self.client().await?;
+        self.refuse_virtual_removal(&source)?;
+        self.refuse_virtual_removal(&destination)?;
+        match (
+            location(&self.apps_directory, &source),
+            location(&self.apps_directory, &destination),
+        ) {
+            (Location::Media(_), Location::Media(_)) => {}
+            (Location::App { bundle: a, .. }, Location::App { bundle: b, .. }) if a == b => {}
+            _ => {
+                return Err(permanent(
+                    "cannot rename across AFC app and media namespaces",
+                ))
+            }
+        }
+        let (mut client, source) = self.client_for(&source).await?;
+        let destination = match location(&self.apps_directory, &destination) {
+            Location::Media(path) => path.to_owned(),
+            Location::App { path, .. } => path,
+            Location::Apps => unreachable!(),
+        };
         let info = client
             .get_file_info_raw(source.clone())
             .await
@@ -441,7 +605,8 @@ impl Connection for AfcConnection {
     }
     async fn create_directory(&self, path: &str, parents: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let mut client = self.client().await?;
+        self.refuse_virtual_removal(&path)?;
+        let (mut client, path) = self.client_for(&path).await?;
         if !parents {
             return client.mk_dir(path).await.map_err(err);
         }
@@ -493,6 +658,84 @@ mod tests {
         assert_eq!(resolve("/DCIM", "../../../Books").unwrap(), "/Books");
         assert_eq!(resolve("/DCIM", "/Downloads").unwrap(), "/Downloads");
         assert!(resolve("/", "a\0b").is_err());
+    }
+
+    #[test]
+    fn app_directory_setting_and_path_routing() {
+        let mut settings = Settings::new();
+        Afc.register_settings(&mut settings);
+        assert_eq!(settings.text("afc:apps-directory"), Some("Apps"));
+        for name in ["", ".", "..", "a/b", "a\nb", "\0"] {
+            assert!(apps_directory(name).is_err(), "{name:?}");
+        }
+        assert!(apps_directory("Shared Files").is_ok());
+        assert_eq!(location("Apps", "/Apps"), Location::Apps);
+        assert_eq!(
+            location("Apps", "/apps/com.example.reader"),
+            Location::App {
+                bundle: "com.example.reader",
+                path: "/Documents".into()
+            }
+        );
+        assert_eq!(
+            location("Apps", "/Apps/com.example.reader/books/a"),
+            Location::App {
+                bundle: "com.example.reader",
+                path: "/Documents/books/a".into()
+            }
+        );
+        assert_eq!(
+            location("Apps", "/Apps-other/a"),
+            Location::Media("/Apps-other/a")
+        );
+        assert_eq!(location("Shared", "/Apps"), Location::Media("/Apps"));
+        let path = resolve("/Apps/com.example.reader", "../other/file").unwrap();
+        assert_eq!(
+            location("Apps", &path),
+            Location::App {
+                bundle: "other",
+                path: "/Documents/file".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn virtual_directories_and_cross_namespace_rename_are_protected() {
+        let conn = AfcConnection {
+            apps_directory: "Apps".into(),
+            cwd: "/".into(),
+            udid: "dummy".into(),
+            provider: idevice::provider::UsbmuxdProvider {
+                addr: UsbmuxdAddr::default(),
+                tag: 0,
+                udid: "dummy".into(),
+                device_id: 0,
+                label: "test".into(),
+            },
+        };
+        for path in ["/", "/Apps", "/apps/com.example.reader"] {
+            assert!(conn.refuse_virtual_removal(path).is_err());
+        }
+        assert!(conn
+            .refuse_virtual_removal("/Apps/com.example.reader/file")
+            .is_ok());
+        assert!(conn.select_for_removal("/Apps", true).await.is_err());
+        assert!(conn
+            .remove_empty_directory("/Apps/com.example.reader")
+            .await
+            .is_err());
+        assert!(conn
+            .create_directory("/Apps/com.example.reader", true)
+            .await
+            .is_err());
+        assert!(conn
+            .rename_file("/file", "/Apps/com.example.reader/file", false)
+            .await
+            .is_err());
+        assert!(conn
+            .rename_file("/Apps/a/file", "/Apps/b/file", false)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
