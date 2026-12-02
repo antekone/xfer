@@ -1,0 +1,17 @@
+[package]
+name = "iphone-poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["pure", "native"]
+pure = ["dep:idevice"]
+native = ["dep:rusty_libimobiledevice"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["openssl", "usbmuxd", "afc", "house_arrest"], optional = true }
+rusty_libimobiledevice = { version = "=0.2.3", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }

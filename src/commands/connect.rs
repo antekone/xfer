@@ -129,7 +129,7 @@ fn start(
     let session = app.session.clone();
     Ok(app.jobs.start_retrying_operation(
         format!("connect {}", crate::credentials::connection_label(target)),
-        move |_| {
+        move |mut output| {
             let connection = connection.clone();
             let backend = backend.clone();
             let options = options.clone();
@@ -138,7 +138,7 @@ fn start(
             async move {
                 // Serialize changes per attempt; the lock is released during backoff.
                 let mut active = connection.lock().await;
-                let new = backend.connect(options).await?;
+                let new = backend.connect_with_output(options, &mut output).await?;
                 let message = format!("connected {}", new.protocol());
                 let info = SessionInfo::connected(new.as_ref());
                 *active = Some(Box::new(crate::cache::CachedConnection::new(

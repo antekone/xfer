@@ -7,6 +7,7 @@
 
 pub use paths::{cache_dir, config_dir, home_dir, runtime_dir, state_dir};
 
+pub mod afc;
 pub mod backend;
 pub mod bookmarks;
 pub mod cache;

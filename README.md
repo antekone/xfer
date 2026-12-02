@@ -31,12 +31,37 @@ xfer supports these backends:
 | Protocol | URLs | Read operations | Writes |
 | --- | --- | --- | --- |
 | S3 and S3-compatible storage | `s3://`, `http://`, `https://` | browse, `ls`, `get`, `cat`, `mirror` | `put`, `mirror-upload`, `mkdir`, `rm`, `mv` |
+| AFC (iPhone) | `afc://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 | SFTP | `sftp://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 | SMB | `smb://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 | WebDAV | `http://`, `https://`, `dav://`, `davs://`, `webdav://`, `webdavs://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 
 S3-compatible HTTP(S) bookmarks must specify `type = 's3'` (or a `bucket` or
 `accessKey` field), since ordinary HTTP(S) URLs otherwise select WebDAV.
+
+## iPhone over USB
+
+Start the system usbmuxd service, then connect the iPhone. Use `devices` to
+list connected AFC devices and their URLs. A bookmark can refer to a device:
+
+```toml
+[iphone]
+url = "afc://00008110-001615E11186401E"
+```
+
+Use `bookmark edit` to add it, then `open iphone`. You can also use the AFC
+URL directly. If pairing is needed, xfer asks you to unlock the phone, tap
+**Trust**, and enter its passcode. The pairing record is stored by usbmuxd.
+The phone can sometimes be locked after pairing, but access depends on iOS
+and file protection settings.
+
+AFC exposes the media area, not the entire iPhone filesystem. App documents
+through House Arrest are not supported. An AFC directory listing does not
+promise that every entry is readable or writable. Upload and rename check
+whether a destination exists, but AFC does not provide an atomic no-overwrite
+operation; do not modify the same destination concurrently from another app.
+On Linux, install and start usbmuxd and configure USB permissions. macOS and
+FreeBSD support depends on their usbmuxd service and has not yet been tested.
 
 ## Getting started
 
@@ -59,7 +84,8 @@ make
 
 Use `make release` or `make man` to build only the binary or manual.
 The manual artifacts are `target/man/xfer.1.gz` and `target/man/xfer.txt`.
-For a development build, run `cargo run`.
+For a development build, run `cargo run`. AFC support links to OpenSSL, so
+builds also need the OpenSSL development libraries.
 
 On FreeBSD, install the Rust toolchain, Bash, and Perl (for native dependency
 builds), for example `pkg install rust bash perl5`. Install `gmake` and `groff`

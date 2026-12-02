@@ -19,7 +19,7 @@ use crate::{
 use anyhow::{bail, Result};
 use std::cmp::Ordering;
 
-const USAGE: &str = "usage: ls [-FlarSh] [--] [path]";
+const USAGE: &str = "usage: ls [-FlarSht] [--] [path]";
 
 pub(crate) fn register_settings(settings: &mut Settings) {
     settings.register(
@@ -35,6 +35,7 @@ struct LsArgs {
     display: DisplayOptions,
     all: bool,
     size: bool,
+    time: bool,
     reverse: bool,
 }
 impl LsArgs {
@@ -68,6 +69,7 @@ impl LsArgs {
                     "--no-human-readable" => self.display.human_readable = false,
                     "--no-all" => self.all = false,
                     "--no-size" => self.size = false,
+                    "--no-time" => self.time = false,
                     "--no-reverse" => self.reverse = false,
                     _ => bail!("unknown ls option {word}; {USAGE}"),
                 }
@@ -78,7 +80,14 @@ impl LsArgs {
                         'l' => self.display.long = true,
                         'h' => self.display.human_readable = true,
                         'a' => self.all = true,
-                        'S' => self.size = true,
+                        'S' => {
+                            self.size = true;
+                            self.time = false;
+                        }
+                        't' => {
+                            self.time = true;
+                            self.size = false;
+                        }
                         'r' => self.reverse = true,
                         _ => bail!("unknown ls option -{flag}; {USAGE}"),
                     }
@@ -93,7 +102,12 @@ impl LsArgs {
     fn compare(&self, left: &Content, right: &Content) -> Ordering {
         let (left_name, left_directory, left_size) = attributes(left);
         let (right_name, right_directory, right_size) = attributes(right);
-        let order = if self.size {
+        let order = if self.time {
+            modified(right)
+                .cmp(&modified(left))
+                .then_with(|| left_name.cmp(right_name))
+                .then_with(|| right_directory.cmp(&left_directory))
+        } else if self.size {
             // Unknown sizes sort after known sizes, without pretending they are zero.
             right_size
                 .cmp(&left_size)
@@ -121,6 +135,15 @@ fn attributes(content: &Content) -> (&str, bool, Option<u64>) {
     }
 }
 
+fn modified(content: &Content) -> Option<chrono::DateTime<chrono::Utc>> {
+    match content {
+        Content::Directory(info) => info.modified,
+        Content::File(info) => info.modified,
+        Content::Bucket(info) => info.created,
+        Content::Comment(_) => None,
+    }
+}
+
 pub(super) struct Ls;
 impl Command for Ls {
     fn names(&self) -> &'static [&'static str] {
@@ -131,7 +154,7 @@ impl Command for Ls {
     }
     fn help(&self) -> Option<(&'static str, &'static str)> {
         Some((
-            "ls [-FlarSh] [path]",
+            "ls [-FlarSht] [path]",
             "list entries; base: ui:ls-default-options, --no-* disables",
         ))
     }
@@ -503,6 +526,81 @@ mod tests {
         assert_eq!(
             LsArgs::with_defaults(app.settings.text("ui:ls-default-options").unwrap(), []).unwrap(),
             LsArgs::default()
+        );
+    }
+
+    #[test]
+    fn time_sort_orders_newest_first_and_breaks_ties_by_name() {
+        let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let mut newer = file("newer", Some(1));
+        let mut same_file = file("same", Some(2));
+        let mut same_dir = directory("same/", None);
+        let mut older = directory("older/", None);
+        if let Content::File(info) = &mut newer {
+            info.modified = Some(at(30));
+        }
+        if let Content::File(info) = &mut same_file {
+            info.modified = Some(at(20));
+        }
+        if let Content::Directory(info) = &mut same_dir {
+            info.modified = Some(at(20));
+        }
+        if let Content::Directory(info) = &mut older {
+            info.modified = Some(at(10));
+        }
+        let bucket = Content::Bucket(BucketInfo {
+            name: "bucket".into(),
+            created: Some(at(25)),
+        });
+        let mut records = vec![
+            file("unknown", None),
+            older,
+            same_file,
+            bucket,
+            same_dir,
+            newer,
+        ];
+        let mut args = LsArgs::parse(["-t"]).unwrap();
+        records.sort_unstable_by(|a, b| args.compare(a, b));
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (attributes(r).0, attributes(r).1))
+                .collect::<Vec<_>>(),
+            vec![
+                ("newer", false),
+                ("bucket", true),
+                ("same", true),
+                ("same", false),
+                ("older", true),
+                ("unknown", false)
+            ]
+        );
+        args.reverse = true;
+        records.sort_unstable_by(|a, b| args.compare(a, b));
+        assert_eq!(
+            records.iter().map(|r| attributes(r).0).collect::<Vec<_>>(),
+            vec!["unknown", "older", "same", "same", "bucket", "newer"]
+        );
+    }
+
+    #[test]
+    fn time_and_size_options_use_the_last_sort_flag() {
+        assert!(LsArgs::with_defaults("-S", ["-t"]).unwrap().time);
+        assert!(!LsArgs::with_defaults("-S", ["-t"]).unwrap().size);
+        assert!(LsArgs::with_defaults("-t", ["-S"]).unwrap().size);
+        assert!(!LsArgs::with_defaults("-t", ["-S"]).unwrap().time);
+        assert_eq!(
+            LsArgs::with_defaults("-t", ["--no-time"]).unwrap(),
+            LsArgs::default()
+        );
+        assert_eq!(
+            LsArgs::parse(["-St"]).unwrap(),
+            LsArgs::parse(["-t"]).unwrap()
+        );
+        assert_eq!(
+            LsArgs::parse(["-tS"]).unwrap(),
+            LsArgs::parse(["-S"]).unwrap()
         );
     }
 

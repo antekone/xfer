@@ -178,6 +178,7 @@ impl Daemon {
         crate::commands::ls::register_settings(&mut settings);
         crate::cache::CacheOptions::register(&mut settings);
         let backends: Vec<Box<dyn Backend>> = vec![
+            Box::new(crate::afc::Afc),
             Box::new(Sftp),
             Box::new(S3),
             Box::new(Smb),

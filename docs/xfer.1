@@ -23,7 +23,7 @@ xfer \- interactive remote file transfer client
 .SH DESCRIPTION
 .B xfer
 is an interactive, terminal-based file transfer program for S3 and
-S3-compatible storage, SFTP, SMB, and WebDAV. It provides a command prompt,
+S3-compatible storage, SFTP, SMB, WebDAV, and iPhone AFC. It provides a command prompt,
 remote and local working directories, listings, recursive transfers,
 completion, a file selector, a pager, and job control.
 .PP
@@ -209,6 +209,9 @@ bookmarks may specify a backend explicitly. See
 and
 .BR BOOKMARKS .
 .TP
+.B devices
+List connected AFC devices with their protocol and URL.
+.TP
 .B detach
 Detach the terminal. Running daemon jobs continue; the daemon remains
 only while jobs are running. Reattach using
@@ -258,7 +261,7 @@ or
 .BR ~/ .
 The initial local directory is the directory from which the daemon started.
 .TP
-.B ls \fR[\fB\-FlarSh\fR] [\fB\-\-\fR] [\fIpath\fR]
+.B ls \fR[\fB\-FlarSht\fR] [\fB\-\-\fR] [\fIpath\fR]
 List remote entries. Without a path, list the current directory. A path
 may name a directory, a file, or a supported filename pattern.
 Default options come from
@@ -280,6 +283,11 @@ Reverse the sort order.
 .B \-S
 Sort by size, largest first.
 .TP
+.B \-t
+Sort by modification time, newest first. For S3 buckets, use creation time.
+Entries with no timestamp sort last; \fB-r\fR reverses the complete order.
+When both \fB-t\fR and \fB-S\fR are present, the last one selects the sort order.
+.TP
 .B \-h
 Display human-readable sizes.
 .RE
@@ -291,6 +299,7 @@ group. Command options are applied after the defaults. Use
 .BR \-\-no-all ,
 .BR \-\-no-reverse ,
 .BR \-\-no-size ,
+.BR \-\-no-time ,
 or
 .B \-\-no-human-readable
 to disable the corresponding option.
@@ -361,7 +370,7 @@ Delete exact remote paths. Without
 only files are removed.
 .B WARNING: \-r recursively deletes directories and their contents. This is
 dangerous and cannot be undone.
-Recursive deletion is supported for SFTP, SMB and S3; WebDAV recursive deletion
+Recursive deletion is supported for AFC, SFTP, SMB and S3; WebDAV recursive deletion
 is not supported because a collection DELETE can recursively remove newly
 created children. Symlinks are not followed by SFTP; SMB reparse points are
 refused. Do not modify a remote tree concurrently with recursive deletion.
@@ -387,6 +396,15 @@ are redacted.
 Without an argument, show daemon, connection, local and remote directory,
 and configuration-file information. With a job ID, show job details.
 .SH PROTOCOLS
+.TP
+.B afc://\fIudid
+Connect to an iPhone through the system usbmuxd service. Use
+.B devices
+to find its UDID. If pairing is needed, unlock the phone, tap Trust,
+and enter its passcode. AFC exposes the media area, not the full device
+filesystem or app documents. Access depends on iOS and file protection.
+Upload and rename destination checks are not atomic; do not modify the
+same destination concurrently from another app.
 .TP
 .B s3://\fIbucket
 Use S3 with the default AWS credential chain unless bookmark credentials

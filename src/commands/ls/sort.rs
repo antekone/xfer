@@ -210,13 +210,25 @@ mod tests {
 
     #[tokio::test]
     async fn memory_and_disk_sorting_match_for_all_options_and_hide_dotfiles_only_in_views() {
-        for flags in ["", "-a", "-F", "-l", "-lF", "-S", "-r", "-Sr", "-laFSr"] {
+        for flags in [
+            "", "-a", "-F", "-l", "-lF", "-S", "-r", "-Sr", "-t", "-tr", "-laFSr",
+        ] {
             let args = LsArgs::parse(flags.split_whitespace()).unwrap();
+            let mut records = entries();
+            for (index, record) in records.iter_mut().enumerate() {
+                let date = chrono::DateTime::from_timestamp((index % 4) as i64, 0);
+                match record {
+                    Content::File(info) if index % 3 != 0 => info.modified = date,
+                    Content::Directory(info) if index % 3 != 0 => info.modified = date,
+                    Content::Bucket(info) if index % 3 != 0 => info.created = date,
+                    _ => {}
+                }
+            }
             let mut outputs = Vec::new();
             for limit in [1, 2, 3, 4, 100] {
                 let mut listing = SortedListing::new(args.clone());
                 listing.limit = limit;
-                for entry in entries() {
+                for entry in records.clone() {
                     listing.emit(entry).unwrap();
                 }
                 assert!(listing.buffer.len() < limit);
@@ -238,7 +250,7 @@ mod tests {
                 outputs.windows(2).all(|pair| pair[0] == pair[1]),
                 "{flags}: {outputs:?}"
             );
-            let mut expected = entries();
+            let mut expected = records;
             expected.retain(|entry| args.all || !attributes(entry).0.starts_with('.'));
             expected.sort_unstable_by(|a, b| args.compare(a, b));
             assert_eq!(

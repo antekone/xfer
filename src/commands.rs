@@ -18,6 +18,7 @@ pub(crate) mod bookmark;
 pub(crate) mod cat;
 pub(crate) mod cd;
 pub(crate) mod connect;
+pub(crate) mod devices;
 pub(crate) mod du;
 pub(crate) mod get;
 pub(crate) mod ls;
@@ -211,6 +212,7 @@ pub static COMMANDS: &[&dyn Command] = &[
     &HELP,
     &DEBUG,
     &connect::Connect,
+    &devices::Devices,
     &DISCONNECT,
     &cd::Cd,
     &PWD,
@@ -1037,7 +1039,7 @@ mod tests {
         assert!(app.command("show s3:region")[0].starts_with("s3:region: test region"));
         for (input, usage) in [
             ("cd a b", "usage: cd [directory]"),
-            ("ls a b", "usage: ls [-FlarSh] [--] [path]"),
+            ("ls a b", "usage: ls [-FlarSht] [--] [path]"),
             ("get", "usage: get [-c] [--] <filenames...>"),
             ("pwd extra", "usage: pwd"),
         ] {

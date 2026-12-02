@@ -143,6 +143,13 @@ pub trait Backend: Send + Sync {
     async fn connect(&self, _options: ConnectOptions) -> Result<Box<dyn Connection>> {
         bail!("{} backend is not implemented yet", self.protocol())
     }
+    async fn connect_with_output(
+        &self,
+        options: ConnectOptions,
+        _output: &mut crate::core::OutputStore,
+    ) -> Result<Box<dyn Connection>> {
+        self.connect(options).await
+    }
 }
 
 /// Shared exact-file syntax, also enforced by backends used without the CLI.
