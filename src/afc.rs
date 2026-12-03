@@ -282,7 +282,6 @@ impl Afc {
             udid: device.udid,
             cwd: "/".into(),
             sessions: Mutex::new(Sessions::seeded(client)),
-            documents_only: Default::default(),
         }))
     }
 }
@@ -293,9 +292,6 @@ struct AfcConnection {
     udid: String,
     cwd: String,
     sessions: Mutex<Sessions>,
-    /// Bundles whose House Arrest only allowed VendDocuments (not signed for
-    /// VendContainer); their paths live under /Documents.
-    documents_only: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Cached AFC service sessions: one for the media area and one per app data
@@ -307,7 +303,7 @@ struct AfcConnection {
 #[derive(Default)]
 struct Sessions {
     media: Option<AfcClient>,
-    apps: HashMap<String, AfcClient>,
+    apps: HashMap<(String, Vend), AfcClient>,
 }
 
 impl Sessions {
@@ -324,14 +320,51 @@ impl Sessions {
 #[derive(Debug, PartialEq, Eq)]
 enum Namespace {
     Media,
-    App(String),
+    App(String, Vend),
+}
+
+/// The two House Arrest commands: `VendContainer` (whole app container, only
+/// for development-signed apps) and `VendDocuments` (the Documents folder,
+/// for apps with file sharing enabled). They are exposed as the virtual
+/// `Container` and `Documents` directories inside `/Apps/<bundle>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Vend {
+    Container,
+    Documents,
+}
+impl Vend {
+    const ALL: [Vend; 2] = [Vend::Container, Vend::Documents];
+    fn name(self) -> &'static str {
+        match self {
+            Vend::Container => "Container",
+            Vend::Documents => "Documents",
+        }
+    }
+    fn parse(name: &str) -> Option<Vend> {
+        Vend::ALL
+            .into_iter()
+            .find(|v| v.name().eq_ignore_ascii_case(name))
+    }
 }
 
 fn route(apps: &str, resolved: &str) -> Result<(Namespace, String)> {
     match location(apps, resolved) {
         Location::Media(path) => Ok((Namespace::Media, path.to_owned())),
-        Location::App { bundle, path } => Ok((Namespace::App(bundle.to_owned()), path)),
-        Location::Apps => Err(permanent("the virtual apps directory cannot be modified")),
+        Location::App { bundle, vend, path } => {
+            // VendDocuments exposes the Documents folder under /Documents.
+            let path = match vend {
+                Vend::Container => path,
+                Vend::Documents if path == "/" => "/Documents".to_owned(),
+                Vend::Documents => format!("/Documents{path}"),
+            };
+            Ok((Namespace::App(bundle.to_owned(), vend), path))
+        }
+        Location::Apps | Location::AppRoot { .. } => {
+            Err(permanent("the virtual apps directory cannot be modified"))
+        }
+        Location::AppUnknown => Err(permanent(
+            "no such directory in an app; use Container or Documents",
+        )),
     }
 }
 fn apps_directory(value: &str) -> Result<String> {
@@ -348,24 +381,38 @@ fn apps_directory(value: &str) -> Result<String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Location<'a> {
     Apps,
-    App { bundle: &'a str, path: String },
+    /// `/Apps/<bundle>`: virtual, lists the `Container` and `Documents` views.
+    AppRoot {
+        bundle: &'a str,
+    },
+    App {
+        bundle: &'a str,
+        vend: Vend,
+        path: String,
+    },
+    /// `/Apps/<bundle>/<other>`: only Container and Documents exist.
+    AppUnknown,
     Media(&'a str),
 }
 fn location<'a>(apps: &str, path: &'a str) -> Location<'a> {
-    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let mut parts = path.trim_start_matches('/').splitn(4, '/');
     let first = parts.next().unwrap_or("");
     if !first.eq_ignore_ascii_case(apps) {
         return Location::Media(path);
     }
     match parts.next() {
         None | Some("") => Location::Apps,
-        Some(bundle) => {
-            let tail = parts.next().unwrap_or("");
-            Location::App {
-                bundle,
-                path: format!("/{tail}"),
-            }
-        }
+        Some(bundle) => match parts.next() {
+            None | Some("") => Location::AppRoot { bundle },
+            Some(kind) => match Vend::parse(kind) {
+                Some(vend) => Location::App {
+                    bundle,
+                    vend,
+                    path: format!("/{}", parts.next().unwrap_or("")),
+                },
+                None => Location::AppUnknown,
+            },
+        },
     }
 }
 fn virtual_directory(name: &str) -> Content {
@@ -383,52 +430,23 @@ impl AfcConnection {
     async fn start_session(&self, namespace: &Namespace) -> Result<AfcClient> {
         match namespace {
             Namespace::Media => AfcClient::connect(&self.provider).await.map_err(err),
-            Namespace::App(bundle) => {
+            Namespace::App(bundle, vend) => {
                 let client = HouseArrestClient::connect(&self.provider)
                     .await
                     .map_err(err)?;
-                match client.vend_container(bundle).await {
-                    Ok(afc) => {
-                        self.documents_only.lock().unwrap().remove(bundle);
-                        Ok(afc)
-                    }
-                    Err(_) => {
-                        // Apps that are not development-signed refuse
-                        // VendContainer; fall back to the Documents view.
-                        let client = HouseArrestClient::connect(&self.provider)
-                            .await
-                            .map_err(err)?;
-                        let afc = client.vend_documents(bundle).await.map_err(|e| {
-                            permanent(format!("cannot access the app container for {bundle}: {e}"))
-                        })?;
-                        self.documents_only.lock().unwrap().insert(bundle.clone());
-                        Ok(afc)
-                    }
-                }
+                let afc = match vend {
+                    Vend::Container => client.vend_container(bundle).await,
+                    Vend::Documents => client.vend_documents(bundle).await,
+                };
+                afc.map_err(|e| {
+                    permanent(format!("cannot access {} of {bundle}: {e}", vend.name()))
+                })
             }
         }
     }
 
-    /// Resolves a path to a namespace and a path inside its AFC session,
-    /// opening the app session first when needed to learn its root mode.
-    async fn route(&self, resolved: &str) -> Result<(Namespace, String)> {
-        let (namespace, path) = route(&self.apps_directory, resolved)?;
-        if let Namespace::App(bundle) = &namespace {
-            let known = self.sessions.lock().await.apps.contains_key(bundle);
-            if !known {
-                let client = self.start_session(&namespace).await?;
-                self.keep_session(&namespace, client).await;
-            }
-            if self.documents_only.lock().unwrap().contains(bundle) {
-                let path = if path == "/" {
-                    "/Documents".to_owned()
-                } else {
-                    format!("/Documents{path}")
-                };
-                return Ok((namespace, path));
-            }
-        }
-        Ok((namespace, path))
+    fn route(&self, resolved: &str) -> Result<(Namespace, String)> {
+        route(&self.apps_directory, resolved)
     }
 
     /// Takes the cached session for a namespace, or builds a new one. The
@@ -438,7 +456,7 @@ impl AfcConnection {
             let mut sessions = self.sessions.lock().await;
             match namespace {
                 Namespace::Media => sessions.media.take(),
-                Namespace::App(bundle) => sessions.apps.remove(bundle),
+                Namespace::App(bundle, vend) => sessions.apps.remove(&(bundle.clone(), *vend)),
             }
         };
         match cached {
@@ -452,8 +470,8 @@ impl AfcConnection {
         let mut sessions = self.sessions.lock().await;
         match namespace {
             Namespace::Media => sessions.media = Some(client),
-            Namespace::App(bundle) => {
-                sessions.apps.insert(bundle.clone(), client);
+            Namespace::App(bundle, vend) => {
+                sessions.apps.insert((bundle.clone(), *vend), client);
             }
         }
     }
@@ -559,7 +577,7 @@ impl AfcConnection {
     fn refuse_virtual_removal(&self, path: &str) -> Result<()> {
         let protected = path == "/"
             || match location(&self.apps_directory, path) {
-                Location::Apps => true,
+                Location::Apps | Location::AppRoot { .. } | Location::AppUnknown => true,
                 Location::App { path, .. } => path == "/",
                 Location::Media(_) => false,
             };
@@ -655,8 +673,9 @@ impl Connection for AfcConnection {
             Location::Apps => {
                 self.apps().await?;
             }
+            Location::AppRoot { .. } => {}
             _ => {
-                let (namespace, inner) = self.route(&path).await?;
+                let (namespace, inner) = self.route(&path)?;
                 self.with_session(&namespace, |client| {
                     let inner = inner.clone();
                     Box::pin(async move { client.list_dir(inner).await.map_err(err) })
@@ -676,7 +695,13 @@ impl Connection for AfcConnection {
             }
             return Ok(apps.len() as u64);
         }
-        let (namespace, inner) = self.route(&path).await?;
+        if let Location::AppRoot { .. } = location(&self.apps_directory, &path) {
+            for vend in Vend::ALL {
+                output.emit(virtual_directory(vend.name()))?;
+            }
+            return Ok(Vend::ALL.len() as u64);
+        }
+        let (namespace, inner) = self.route(&path)?;
         let info = self
             .with_session(&namespace, |client| {
                 let inner = inner.clone();
@@ -726,7 +751,7 @@ impl Connection for AfcConnection {
     }
     async fn stat_file(&self, path: &str) -> Result<RemoteFile> {
         let path = resolve(&self.cwd, path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         let info = self
             .with_session(&namespace, |client| {
                 let inner = inner.clone();
@@ -743,7 +768,7 @@ impl Connection for AfcConnection {
         sink: &mut dyn DownloadSink,
     ) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         let (mut client, cached) = self.take_session(&namespace).await?;
         let mut delivered = offset;
         match Self::download_via(&mut client, &inner, &mut delivered, expected, sink).await {
@@ -769,7 +794,7 @@ impl Connection for AfcConnection {
     }
     async fn upload(&self, local: &Path, path: &str, overwrite: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         let inner_for_check = inner.clone();
         let existing = self
             .with_session(&namespace, |client| {
@@ -825,7 +850,7 @@ impl Connection for AfcConnection {
             return Err(permanent("cannot remove the AFC root"));
         }
         self.refuse_virtual_removal(&resolved)?;
-        let (namespace, inner) = self.route(&resolved).await?;
+        let (namespace, inner) = self.route(&resolved)?;
         let inner_for_check = inner.clone();
         let info = self
             .with_session(&namespace, |client| {
@@ -850,7 +875,7 @@ impl Connection for AfcConnection {
             return Err(permanent("cannot remove the AFC root"));
         }
         self.refuse_virtual_removal(&path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         let inner_for_check = inner.clone();
         let info = self
             .with_session(&namespace, |client| {
@@ -877,7 +902,7 @@ impl Connection for AfcConnection {
         crate::backend::validate_file_path(path)?;
         let path = resolve(&self.cwd, path)?;
         self.refuse_virtual_removal(&path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         let inner_for_check = inner.clone();
         let info = self
             .with_session(&namespace, |client| {
@@ -911,15 +936,22 @@ impl Connection for AfcConnection {
             location(&self.apps_directory, &destination),
         ) {
             (Location::Media(_), Location::Media(_)) => {}
-            (Location::App { bundle: a, .. }, Location::App { bundle: b, .. }) if a == b => {}
+            (
+                Location::App {
+                    bundle: a, vend: x, ..
+                },
+                Location::App {
+                    bundle: b, vend: y, ..
+                },
+            ) if a == b && x == y => {}
             _ => {
                 return Err(permanent(
                     "cannot rename across AFC app and media namespaces",
                 ))
             }
         }
-        let (namespace, source_inner) = self.route(&source).await?;
-        let (_, destination_inner) = self.route(&destination).await?;
+        let (namespace, source_inner) = self.route(&source)?;
+        let (_, destination_inner) = self.route(&destination)?;
         let source_for_check = source_inner.clone();
         let info = self
             .with_session(&namespace, |client| {
@@ -971,7 +1003,7 @@ impl Connection for AfcConnection {
     async fn create_directory(&self, path: &str, parents: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
         self.refuse_virtual_removal(&path)?;
-        let (namespace, inner) = self.route(&path).await?;
+        let (namespace, inner) = self.route(&path)?;
         if !parents {
             return self
                 .with_session(&namespace, |client| {
@@ -1058,15 +1090,24 @@ mod tests {
         assert_eq!(location("Apps", "/Apps"), Location::Apps);
         assert_eq!(
             location("Apps", "/apps/com.example.reader"),
-            Location::App {
-                bundle: "com.example.reader",
-                path: "/".into()
+            Location::AppRoot {
+                bundle: "com.example.reader"
             }
         );
         assert_eq!(
-            location("Apps", "/Apps/com.example.reader/books/a"),
+            location("Apps", "/Apps/com.example.reader/documents"),
             Location::App {
                 bundle: "com.example.reader",
+                vend: Vend::Documents,
+                path: "/".into()
+            }
+        );
+        assert_eq!(location("Apps", "/Apps/a/bogus"), Location::AppUnknown);
+        assert_eq!(
+            location("Apps", "/Apps/com.example.reader/Container/books/a"),
+            Location::App {
+                bundle: "com.example.reader",
+                vend: Vend::Container,
                 path: "/books/a".into()
             }
         );
@@ -1075,13 +1116,29 @@ mod tests {
             Location::Media("/Apps-other/a")
         );
         assert_eq!(location("Shared", "/Apps"), Location::Media("/Apps"));
-        let path = resolve("/Apps/com.example.reader", "../other/file").unwrap();
+        let path = resolve(
+            "/Apps/com.example.reader/Documents",
+            "../../other/Documents/file",
+        )
+        .unwrap();
         assert_eq!(
             location("Apps", &path),
             Location::App {
                 bundle: "other",
+                vend: Vend::Documents,
                 path: "/file".into()
             }
+        );
+        assert_eq!(
+            route("Apps", "/Apps/b/Documents/x").unwrap(),
+            (
+                Namespace::App("b".into(), Vend::Documents),
+                "/Documents/x".into()
+            )
+        );
+        assert_eq!(
+            route("Apps", "/Apps/b/Container").unwrap(),
+            (Namespace::App("b".into(), Vend::Container), "/".into())
         );
     }
 
@@ -1099,13 +1156,19 @@ mod tests {
                 label: "test".into(),
             },
             sessions: Default::default(),
-            documents_only: Default::default(),
         };
-        for path in ["/", "/Apps", "/apps/com.example.reader"] {
+        for path in [
+            "/",
+            "/Apps",
+            "/apps/com.example.reader",
+            "/Apps/com.example.reader/Container",
+            "/Apps/com.example.reader/Documents",
+            "/Apps/com.example.reader/bogus",
+        ] {
             assert!(conn.refuse_virtual_removal(path).is_err());
         }
         assert!(conn
-            .refuse_virtual_removal("/Apps/com.example.reader/file")
+            .refuse_virtual_removal("/Apps/com.example.reader/Documents/file")
             .is_ok());
         assert!(conn.select_for_removal("/Apps", true).await.is_err());
         assert!(conn
@@ -1117,11 +1180,11 @@ mod tests {
             .await
             .is_err());
         assert!(conn
-            .rename_file("/file", "/Apps/com.example.reader/file", false)
+            .rename_file("/file", "/Apps/com.example.reader/Documents/file", false)
             .await
             .is_err());
         assert!(conn
-            .rename_file("/Apps/a/file", "/Apps/b/file", false)
+            .rename_file("/Apps/a/Documents/file", "/Apps/b/Documents/file", false)
             .await
             .is_err());
     }
