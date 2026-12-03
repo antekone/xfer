@@ -57,8 +57,13 @@ and file protection settings.
 
 AFC exposes the media area, not the entire iPhone filesystem. The virtual
 `/Apps` directory lists bundle IDs for user apps that report file sharing.
-Open `/Apps/<bundle-id>` to access an app's shared Documents through House
-Arrest. iOS controls access, so a listed app may still deny it.
+Open `/Apps/<bundle-id>` to access an app's container through House Arrest;
+its root is the container root, so shared files are under `Documents`. Apps
+that refuse container access (most App Store apps) fall back to their
+Documents folder as the root. iOS
+controls access, so a listed app may still deny it. Sessions are opened once
+and reused; a broken session is rebuilt once, and if that fails the operation
+fails.
 
 To use a different virtual directory name, set `afc:apps-directory` in
 `xfer.conf` (for example, `afc:apps-directory: Shared`) or run

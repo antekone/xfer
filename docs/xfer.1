@@ -403,8 +403,11 @@ Connect to an iPhone through the system usbmuxd service. Use
 to find its UDID. If pairing is needed, unlock the phone, tap Trust,
 and enter its passcode. AFC exposes the media area, not the full device
 filesystem. The virtual /Apps directory lists bundle IDs for user apps that
-report file sharing. Access /Apps/<bundle-id> to browse an app's shared
-Documents through House Arrest. iOS may deny access even when an app is listed.
+report file sharing. Access /Apps/<bundle-id> to browse an app's
+container through House Arrest (shared files are under Documents; apps that refuse container access fall
+back to their Documents folder as the root). Sessions are
+opened once and reused; a broken session is rebuilt once, and a failed rebuild
+fails the operation. iOS may deny access even when an app is listed.
 The virtual name is set by afc:apps-directory. If it conflicts with a media-root
 entry, xfer refuses the connection; select another name and reconnect.
 Upload and rename destination checks are not atomic; do not modify the
@@ -469,7 +472,7 @@ Directory cache lifetime in seconds; zero disables caching. Default: 30.
 Reconnect to apply.
 .TP
 .B afc:apps-directory \fR(string)
-Name of the virtual app-documents directory at the AFC root. Default: Apps.
+Name of the virtual app-container directory at the AFC root. Default: Apps.
 The name must be one non-empty path component, not dot or dot-dot. Reconnect
 to apply a change.
 .TP

@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use idevice::{
     afc::{errors::AfcError, opcode::AfcFopenMode, AfcClient},
     house_arrest::HouseArrestClient,
@@ -23,8 +24,9 @@ use idevice::{
     usbmuxd::{RawPacket, UsbmuxdAddr},
     IdeviceError, IdeviceService,
 };
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 
 pub struct Afc;
 fn permanent(message: impl Into<String>) -> anyhow::Error {
@@ -32,6 +34,61 @@ fn permanent(message: impl Into<String>) -> anyhow::Error {
 }
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
     permanent(format!("AFC: {e}"))
+}
+/// Tokio stream adapters flatten device errors into `io::Error`; treat those as
+/// transport failures so the session is rebuilt once.
+fn stream(e: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(IdeviceError::Socket(e))
+}
+/// Wraps a device-side error unchanged so `with_session` can classify it;
+/// `harden` turns it into a permanent error at the boundary.
+fn device(e: IdeviceError) -> anyhow::Error {
+    anyhow::Error::new(e)
+}
+/// True when an error indicates the session itself is broken, so the same
+/// operation may succeed on a freshly built session. Ordinary protocol
+/// replies such as "object not found" or "permission denied" are not broken
+/// sessions.
+fn broken(error: &IdeviceError) -> bool {
+    matches!(
+        error,
+        IdeviceError::Socket(_)
+            | IdeviceError::Timeout
+            | IdeviceError::NoEstablishedConnection
+            | IdeviceError::UnexpectedResponse(_)
+            | IdeviceError::Plist(_)
+            | IdeviceError::Utf8(_)
+            | IdeviceError::Utf8Error
+            | IdeviceError::NotEnoughBytes(_, _)
+            | IdeviceError::IntegerOverflow
+            | IdeviceError::InternalError(_)
+            | IdeviceError::Afc(
+                AfcError::ServiceNotConnected
+                    | AfcError::MuxError
+                    | AfcError::ReadError
+                    | AfcError::WriteError
+                    | AfcError::IoError
+                    | AfcError::OpHeaderInvalid
+                    | AfcError::UnknownPacketType
+                    | AfcError::InvalidMagic
+                    | AfcError::UnknownOpcode
+                    | AfcError::InternalError,
+            )
+    )
+}
+fn session_broken(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<IdeviceError>().is_some_and(broken)
+}
+/// Keeps xfer-level errors unchanged, and turns device-side failures into
+/// permanent errors with the AFC prefix.
+fn harden(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<NonRetryableError>() {
+        return error;
+    }
+    match error.downcast::<IdeviceError>() {
+        Ok(device) => permanent(format!("AFC: {device}")),
+        Err(other) => other,
+    }
 }
 
 pub async fn devices() -> Result<Vec<(String, String)>> {
@@ -134,7 +191,7 @@ impl Backend for Afc {
         settings.register(
             "afc:apps-directory",
             SettingValue::Text("Apps".into()),
-            "Virtual root directory for app documents (reconnect to apply)",
+            "Virtual root directory for app containers (reconnect to apply)",
         );
     }
     async fn connect(&self, options: ConnectOptions) -> Result<Box<dyn Connection>> {
@@ -219,12 +276,13 @@ impl Afc {
         {
             return Err(permanent(format!("AFC media root contains {apps_directory:?}; set afc:apps-directory to another name and reconnect")));
         }
-        drop(client);
         Ok(Box::new(AfcConnection {
             apps_directory,
             provider,
             udid: device.udid,
             cwd: "/".into(),
+            sessions: Mutex::new(Sessions::seeded(client)),
+            documents_only: Default::default(),
         }))
     }
 }
@@ -234,6 +292,47 @@ struct AfcConnection {
     provider: idevice::provider::UsbmuxdProvider,
     udid: String,
     cwd: String,
+    sessions: Mutex<Sessions>,
+    /// Bundles whose House Arrest only allowed VendDocuments (not signed for
+    /// VendContainer); their paths live under /Documents.
+    documents_only: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Cached AFC service sessions: one for the media area and one per app data
+/// container opened through House Arrest. A session is built on first use and
+/// kept across operations; when an operation fails in a way that suggests the
+/// session itself is broken, it is dropped and built once more, and the
+/// operation is retried. A retry failure or a failure on a fresh session is a
+/// permanent error.
+#[derive(Default)]
+struct Sessions {
+    media: Option<AfcClient>,
+    apps: HashMap<String, AfcClient>,
+}
+
+impl Sessions {
+    fn seeded(media: AfcClient) -> Self {
+        Self {
+            media: Some(media),
+            apps: HashMap::new(),
+        }
+    }
+}
+
+/// Which AFC service session an operation needs: the media area, or the data
+/// container of one app through House Arrest.
+#[derive(Debug, PartialEq, Eq)]
+enum Namespace {
+    Media,
+    App(String),
+}
+
+fn route(apps: &str, resolved: &str) -> Result<(Namespace, String)> {
+    match location(apps, resolved) {
+        Location::Media(path) => Ok((Namespace::Media, path.to_owned())),
+        Location::App { bundle, path } => Ok((Namespace::App(bundle.to_owned()), path)),
+        Location::Apps => Err(permanent("the virtual apps directory cannot be modified")),
+    }
 }
 fn apps_directory(value: &str) -> Result<String> {
     if value.is_empty()
@@ -262,12 +361,10 @@ fn location<'a>(apps: &str, path: &'a str) -> Location<'a> {
         None | Some("") => Location::Apps,
         Some(bundle) => {
             let tail = parts.next().unwrap_or("");
-            let path = if tail.is_empty() {
-                "/Documents".to_owned()
-            } else {
-                format!("/Documents/{tail}")
-            };
-            Location::App { bundle, path }
+            Location::App {
+                bundle,
+                path: format!("/{tail}"),
+            }
         }
     }
 }
@@ -280,29 +377,190 @@ fn virtual_directory(name: &str) -> Content {
     })
 }
 impl AfcConnection {
-    async fn media_client(&self) -> Result<AfcClient> {
-        AfcClient::connect(&self.provider).await.map_err(err)
-    }
-    async fn client_for(&self, resolved: &str) -> Result<(AfcClient, String)> {
-        match location(&self.apps_directory, resolved) {
-            Location::Media(path) => Ok((self.media_client().await?, path.to_owned())),
-            Location::Apps => Err(permanent("the virtual apps directory cannot be modified")),
-            Location::App { bundle, path } => {
+    /// Builds a new session for one namespace. The media area uses the AFC
+    /// service; an app uses House Arrest, which turns the lockdown connection
+    /// into an AFC session rooted at the app's data container.
+    async fn start_session(&self, namespace: &Namespace) -> Result<AfcClient> {
+        match namespace {
+            Namespace::Media => AfcClient::connect(&self.provider).await.map_err(err),
+            Namespace::App(bundle) => {
                 let client = HouseArrestClient::connect(&self.provider)
                     .await
                     .map_err(err)?;
-                let afc = client.vend_documents(bundle).await.map_err(|e| {
-                    permanent(format!("cannot access shared documents for {bundle}: {e}"))
-                })?;
-                Ok((afc, path))
+                match client.vend_container(bundle).await {
+                    Ok(afc) => {
+                        self.documents_only.lock().unwrap().remove(bundle);
+                        Ok(afc)
+                    }
+                    Err(_) => {
+                        // Apps that are not development-signed refuse
+                        // VendContainer; fall back to the Documents view.
+                        let client = HouseArrestClient::connect(&self.provider)
+                            .await
+                            .map_err(err)?;
+                        let afc = client.vend_documents(bundle).await.map_err(|e| {
+                            permanent(format!("cannot access the app container for {bundle}: {e}"))
+                        })?;
+                        self.documents_only.lock().unwrap().insert(bundle.clone());
+                        Ok(afc)
+                    }
+                }
             }
         }
+    }
+
+    /// Resolves a path to a namespace and a path inside its AFC session,
+    /// opening the app session first when needed to learn its root mode.
+    async fn route(&self, resolved: &str) -> Result<(Namespace, String)> {
+        let (namespace, path) = route(&self.apps_directory, resolved)?;
+        if let Namespace::App(bundle) = &namespace {
+            let known = self.sessions.lock().await.apps.contains_key(bundle);
+            if !known {
+                let client = self.start_session(&namespace).await?;
+                self.keep_session(&namespace, client).await;
+            }
+            if self.documents_only.lock().unwrap().contains(bundle) {
+                let path = if path == "/" {
+                    "/Documents".to_owned()
+                } else {
+                    format!("/Documents{path}")
+                };
+                return Ok((namespace, path));
+            }
+        }
+        Ok((namespace, path))
+    }
+
+    /// Takes the cached session for a namespace, or builds a new one. The
+    /// boolean reports whether the session came from the cache.
+    async fn take_session(&self, namespace: &Namespace) -> Result<(AfcClient, bool)> {
+        let cached = {
+            let mut sessions = self.sessions.lock().await;
+            match namespace {
+                Namespace::Media => sessions.media.take(),
+                Namespace::App(bundle) => sessions.apps.remove(bundle),
+            }
+        };
+        match cached {
+            Some(client) => Ok((client, true)),
+            None => Ok((self.start_session(namespace).await?, false)),
+        }
+    }
+
+    /// Returns a healthy session to the cache.
+    async fn keep_session(&self, namespace: &Namespace, client: AfcClient) {
+        let mut sessions = self.sessions.lock().await;
+        match namespace {
+            Namespace::Media => sessions.media = Some(client),
+            Namespace::App(bundle) => {
+                sessions.apps.insert(bundle.clone(), client);
+            }
+        }
+    }
+
+    /// Runs one operation on the cached session for a namespace. When the
+    /// cached session fails in a way that indicates the session itself is
+    /// broken, the session is rebuilt once and the operation retried; a
+    /// retry failure, a failure on a fresh session, or a semantic error is a
+    /// permanent failure.
+    async fn with_session<T>(
+        &self,
+        namespace: &Namespace,
+        mut operation: impl for<'session> FnMut(
+            &'session mut AfcClient,
+        ) -> BoxFuture<'session, Result<T>>,
+    ) -> Result<T> {
+        let (mut client, cached) = self.take_session(namespace).await?;
+        match operation(&mut client).await {
+            Ok(value) => {
+                self.keep_session(namespace, client).await;
+                return Ok(value);
+            }
+            Err(error) => {
+                if !cached || !session_broken(&error) {
+                    return Err(harden(error));
+                }
+            }
+        }
+        drop(client);
+        let mut client = self.start_session(namespace).await?;
+        match operation(&mut client).await {
+            Ok(value) => {
+                self.keep_session(namespace, client).await;
+                Ok(value)
+            }
+            Err(error) => Err(harden(error)),
+        }
+    }
+
+    /// Reads one file over one session, from the current position to the end,
+    /// updating `delivered` as the sink accepts bytes so that a session rebuild
+    /// can resume from the last byte the sink received.
+    async fn download_via(
+        client: &mut AfcClient,
+        inner: &str,
+        delivered: &mut u64,
+        expected: &RemoteFile,
+        sink: &mut dyn DownloadSink,
+    ) -> Result<()> {
+        let before = remote(&client.get_file_info_raw(inner).await.map_err(device)?)?;
+        if before.size != expected.size
+            || before.revision != expected.revision
+            || *delivered > expected.size
+        {
+            return Err(permanent("AFC file changed or resume offset is invalid"));
+        }
+        let mut file = client
+            .open(inner, AfcFopenMode::RdOnly)
+            .await
+            .map_err(device)?;
+        file.seek(std::io::SeekFrom::Start(*delivered))
+            .await
+            .map_err(stream)?;
+        let mut left = expected.size - *delivered;
+        while left > 0 {
+            let cap = left.min(65536u64) as usize;
+            let chunk = file.read_n(cap).await.map_err(device)?;
+            if chunk.is_empty() {
+                return Err(permanent("unexpected end of AFC file"));
+            }
+            sink.write(&chunk)?;
+            left -= chunk.len() as u64;
+            *delivered += chunk.len() as u64;
+        }
+        file.close().await.map_err(device)?;
+        let after = remote(&client.get_file_info_raw(inner).await.map_err(device)?)?;
+        if after.size != expected.size || after.revision != expected.revision {
+            return Err(permanent("AFC file changed during download"));
+        }
+        Ok(())
+    }
+
+    /// Writes one file over one session. Each attempt opens the local file from
+    /// the start, because a failed write attempt leaves the destination with
+    /// an arbitrary amount of data written to it.
+    async fn upload_via(client: &mut AfcClient, inner: &str, local: &Path) -> Result<()> {
+        let mut source = std::fs::File::open(local).map_err(err)?;
+        let mut file = client
+            .open(inner, AfcFopenMode::WrOnly)
+            .await
+            .map_err(device)?;
+        let mut buf = vec![0; 65536];
+        loop {
+            let n = std::io::Read::read(&mut source, &mut buf).map_err(err)?;
+            if n == 0 {
+                break;
+            }
+            file.write_entire(&buf[..n]).await.map_err(device)?;
+        }
+        file.close().await.map_err(device)?;
+        Ok(())
     }
     fn refuse_virtual_removal(&self, path: &str) -> Result<()> {
         let protected = path == "/"
             || match location(&self.apps_directory, path) {
                 Location::Apps => true,
-                Location::App { path, .. } => path == "/Documents",
+                Location::App { path, .. } => path == "/",
                 Location::Media(_) => false,
             };
         if protected {
@@ -398,8 +656,12 @@ impl Connection for AfcConnection {
                 self.apps().await?;
             }
             _ => {
-                let (mut client, inner) = self.client_for(&path).await?;
-                client.list_dir(inner).await.map_err(err)?;
+                let (namespace, inner) = self.route(&path).await?;
+                self.with_session(&namespace, |client| {
+                    let inner = inner.clone();
+                    Box::pin(async move { client.list_dir(inner).await.map_err(err) })
+                })
+                .await?;
             }
         }
         self.cwd = path;
@@ -414,8 +676,13 @@ impl Connection for AfcConnection {
             }
             return Ok(apps.len() as u64);
         }
-        let (mut client, inner) = self.client_for(&path).await?;
-        let info = client.get_file_info_raw(inner.clone()).await.map_err(err)?;
+        let (namespace, inner) = self.route(&path).await?;
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner = inner.clone();
+                Box::pin(async move { client.get_file_info_raw(inner).await.map_err(device) })
+            })
+            .await?;
         if info.get("st_ifmt").map(String::as_str) != Some("S_IFDIR") {
             output.emit_file(metadata_info(
                 path.rsplit('/').next().unwrap_or(&path).into(),
@@ -423,9 +690,14 @@ impl Connection for AfcConnection {
             ))?;
             return Ok(1);
         }
-        let entries = client.list_dir(inner.clone()).await.map_err(err)?;
+        let names = self
+            .with_session(&namespace, |client| {
+                let inner = inner.clone();
+                Box::pin(async move { client.list_dir(inner).await.map_err(device) })
+            })
+            .await?;
         if path == "/"
-            && entries
+            && names
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&self.apps_directory))
         {
@@ -436,12 +708,17 @@ impl Connection for AfcConnection {
             output.emit(virtual_directory(&self.apps_directory))?;
             count += 1;
         }
-        for name in entries {
+        for name in names {
             if name == "." || name == ".." {
                 continue;
             }
             let item = format!("{}/{}", inner.trim_end_matches('/'), name);
-            let info = client.get_file_info_raw(item).await.map_err(err)?;
+            let info = self
+                .with_session(&namespace, |client| {
+                    let item = item.clone();
+                    Box::pin(async move { client.get_file_info_raw(item).await.map_err(device) })
+                })
+                .await?;
             output.emit(metadata_info(name, &info))?;
             count += 1;
         }
@@ -449,8 +726,14 @@ impl Connection for AfcConnection {
     }
     async fn stat_file(&self, path: &str) -> Result<RemoteFile> {
         let path = resolve(&self.cwd, path)?;
-        let (mut client, inner) = self.client_for(&path).await?;
-        remote(&client.get_file_info_raw(inner).await.map_err(err)?)
+        let (namespace, inner) = self.route(&path).await?;
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner = inner.clone();
+                Box::pin(async move { client.get_file_info_raw(inner).await.map_err(device) })
+            })
+            .await?;
+        remote(&info)
     }
     async fn download(
         &self,
@@ -460,63 +743,75 @@ impl Connection for AfcConnection {
         sink: &mut dyn DownloadSink,
     ) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let (mut client, path) = self.client_for(&path).await?;
-        let before = remote(&client.get_file_info_raw(path.clone()).await.map_err(err)?)?;
-        if before.size != expected.size
-            || before.revision != expected.revision
-            || offset > expected.size
-        {
-            return Err(permanent("AFC file changed or resume offset is invalid"));
-        }
-        let mut file = client
-            .open(path.clone(), AfcFopenMode::RdOnly)
-            .await
-            .map_err(err)?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(err)?;
-        let mut left = expected.size - offset;
-        let mut buf = vec![0; 65536];
-        while left > 0 {
-            let cap = left.min(buf.len() as u64) as usize;
-            let n = file.read(&mut buf[..cap]).await.map_err(err)?;
-            if n == 0 {
-                return Err(permanent("unexpected end of AFC file"));
+        let (namespace, inner) = self.route(&path).await?;
+        let (mut client, cached) = self.take_session(&namespace).await?;
+        let mut delivered = offset;
+        match Self::download_via(&mut client, &inner, &mut delivered, expected, sink).await {
+            Ok(()) => {
+                self.keep_session(&namespace, client).await;
+                return Ok(());
             }
-            sink.write(&buf[..n])?;
-            left -= n as u64;
+            Err(error) => {
+                if !cached || !session_broken(&error) {
+                    return Err(harden(error));
+                }
+            }
         }
-        file.close().await.map_err(err)?;
-        let after = remote(&client.get_file_info_raw(path).await.map_err(err)?)?;
-        if after.size != expected.size || after.revision != expected.revision {
-            return Err(permanent("AFC file changed during download"));
+        drop(client);
+        let mut client = self.start_session(&namespace).await?;
+        match Self::download_via(&mut client, &inner, &mut delivered, expected, sink).await {
+            Ok(()) => {
+                self.keep_session(&namespace, client).await;
+                Ok(())
+            }
+            Err(error) => Err(harden(error)),
         }
-        Ok(())
     }
     async fn upload(&self, local: &Path, path: &str, overwrite: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
-        let (mut client, path) = self.client_for(&path).await?;
-        match client.get_file_info_raw(path.clone()).await {
-            Ok(_) if !overwrite => return Err(permanent("AFC destination already exists")),
-            Ok(info) if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") => {
+        let (namespace, inner) = self.route(&path).await?;
+        let inner_for_check = inner.clone();
+        let existing = self
+            .with_session(&namespace, |client| {
+                let inner_for_check = inner_for_check.clone();
+                Box::pin(async move {
+                    match client.get_file_info_raw(inner_for_check).await {
+                        Ok(info) => Ok(Some(info)),
+                        Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(None),
+                        Err(e) => Err(device(e)),
+                    }
+                })
+            })
+            .await?;
+        match existing {
+            None => {}
+            Some(info) if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") => {
                 return Err(permanent("AFC destination is not a regular file"))
             }
-            Ok(_) => {}
-            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {}
-            Err(e) => return Err(err(e)),
+            Some(_) if !overwrite => return Err(permanent("AFC destination already exists")),
+            Some(_) => {}
         }
-        let mut source = std::fs::File::open(local).map_err(err)?;
-        let mut file = client.open(path, AfcFopenMode::WrOnly).await.map_err(err)?;
-        let mut buf = vec![0; 65536];
-        loop {
-            let n = std::io::Read::read(&mut source, &mut buf).map_err(err)?;
-            if n == 0 {
-                break;
+        let (mut client, cached) = self.take_session(&namespace).await?;
+        match Self::upload_via(&mut client, &inner, local).await {
+            Ok(()) => {
+                self.keep_session(&namespace, client).await;
+                return Ok(());
             }
-            file.write_all(&buf[..n]).await.map_err(err)?;
+            Err(error) => {
+                if !cached || !session_broken(&error) {
+                    return Err(harden(error));
+                }
+            }
         }
-        file.close().await.map_err(err)?;
-        Ok(())
+        drop(client);
+        let mut client = self.start_session(&namespace).await?;
+        match Self::upload_via(&mut client, &inner, local).await {
+            Ok(()) => {
+                self.keep_session(&namespace, client).await;
+                Ok(())
+            }
+            Err(error) => Err(harden(error)),
+        }
     }
     async fn select_for_removal(
         &self,
@@ -530,8 +825,19 @@ impl Connection for AfcConnection {
             return Err(permanent("cannot remove the AFC root"));
         }
         self.refuse_virtual_removal(&resolved)?;
-        let (mut client, inner) = self.client_for(&resolved).await?;
-        let info = client.get_file_info_raw(inner).await.map_err(err)?;
+        let (namespace, inner) = self.route(&resolved).await?;
+        let inner_for_check = inner.clone();
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner_for_check = inner_for_check.clone();
+                Box::pin(async move {
+                    client
+                        .get_file_info_raw(inner_for_check)
+                        .await
+                        .map_err(device)
+                })
+            })
+            .await?;
         if info.get("st_ifmt").map(String::as_str) == Some("S_IFLNK") {
             return Err(permanent("recursive rm refuses AFC symbolic links"));
         }
@@ -544,23 +850,55 @@ impl Connection for AfcConnection {
             return Err(permanent("cannot remove the AFC root"));
         }
         self.refuse_virtual_removal(&path)?;
-        let (mut client, path) = self.client_for(&path).await?;
-        let info = client.get_file_info_raw(path.clone()).await.map_err(err)?;
+        let (namespace, inner) = self.route(&path).await?;
+        let inner_for_check = inner.clone();
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner_for_check = inner_for_check.clone();
+                Box::pin(async move {
+                    client
+                        .get_file_info_raw(inner_for_check)
+                        .await
+                        .map_err(device)
+                })
+            })
+            .await?;
         if info.get("st_ifmt").map(String::as_str) != Some("S_IFDIR") {
             return Err(permanent("AFC path is not a directory"));
         }
-        client.remove(path).await.map_err(err)
+        let inner_for_remove = inner;
+        self.with_session(&namespace, |client| {
+            let inner_for_remove = inner_for_remove.clone();
+            Box::pin(async move { client.remove(inner_for_remove).await.map_err(device) })
+        })
+        .await
     }
     async fn remove_file(&self, path: &str) -> Result<()> {
         crate::backend::validate_file_path(path)?;
         let path = resolve(&self.cwd, path)?;
         self.refuse_virtual_removal(&path)?;
-        let (mut client, path) = self.client_for(&path).await?;
-        let info = client.get_file_info_raw(path.clone()).await.map_err(err)?;
+        let (namespace, inner) = self.route(&path).await?;
+        let inner_for_check = inner.clone();
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner_for_check = inner_for_check.clone();
+                Box::pin(async move {
+                    client
+                        .get_file_info_raw(inner_for_check)
+                        .await
+                        .map_err(device)
+                })
+            })
+            .await?;
         if info.get("st_ifmt").map(String::as_str) == Some("S_IFDIR") {
             return Err(permanent("AFC path is a directory"));
         }
-        client.remove(path).await.map_err(err)
+        let inner_for_remove = inner;
+        self.with_session(&namespace, |client| {
+            let inner_for_remove = inner_for_remove.clone();
+            Box::pin(async move { client.remove(inner_for_remove).await.map_err(device) })
+        })
+        .await
     }
     async fn rename_file(&self, source: &str, destination: &str, overwrite: bool) -> Result<()> {
         crate::backend::validate_rename_paths(source, destination)?;
@@ -580,47 +918,95 @@ impl Connection for AfcConnection {
                 ))
             }
         }
-        let (mut client, source) = self.client_for(&source).await?;
-        let destination = match location(&self.apps_directory, &destination) {
-            Location::Media(path) => path.to_owned(),
-            Location::App { path, .. } => path,
-            Location::Apps => unreachable!(),
-        };
-        let info = client
-            .get_file_info_raw(source.clone())
-            .await
-            .map_err(err)?;
+        let (namespace, source_inner) = self.route(&source).await?;
+        let (_, destination_inner) = self.route(&destination).await?;
+        let source_for_check = source_inner.clone();
+        let info = self
+            .with_session(&namespace, |client| {
+                let source_for_check = source_for_check.clone();
+                Box::pin(async move {
+                    client
+                        .get_file_info_raw(source_for_check)
+                        .await
+                        .map_err(device)
+                })
+            })
+            .await?;
         if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") {
             return Err(permanent("AFC source is not a regular file"));
         }
-        match client.get_file_info_raw(destination.clone()).await {
-            Ok(_) if !overwrite => return Err(permanent("AFC destination already exists")),
-            Ok(info) if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") => {
+        let destination_for_check = destination_inner.clone();
+        let existing = self
+            .with_session(&namespace, |client| {
+                let destination_for_check = destination_for_check.clone();
+                Box::pin(async move {
+                    match client.get_file_info_raw(destination_for_check).await {
+                        Ok(info) => Ok(Some(info)),
+                        Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(None),
+                        Err(e) => Err(device(e)),
+                    }
+                })
+            })
+            .await?;
+        match existing {
+            None => {}
+            Some(info) if info.get("st_ifmt").map(String::as_str) != Some("S_IFREG") => {
                 return Err(permanent("AFC destination is not a regular file"))
             }
-            Ok(_) | Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {}
-            Err(e) => return Err(err(e)),
+            Some(_) if !overwrite => return Err(permanent("AFC destination already exists")),
+            Some(_) => {}
         }
-        client.rename(source, destination).await.map_err(err)
+        self.with_session(&namespace, |client| {
+            let source_inner = source_inner.clone();
+            let destination_inner = destination_inner.clone();
+            Box::pin(async move {
+                client
+                    .rename(source_inner, destination_inner)
+                    .await
+                    .map_err(device)
+            })
+        })
+        .await
     }
     async fn create_directory(&self, path: &str, parents: bool) -> Result<()> {
         let path = resolve(&self.cwd, path)?;
         self.refuse_virtual_removal(&path)?;
-        let (mut client, path) = self.client_for(&path).await?;
+        let (namespace, inner) = self.route(&path).await?;
         if !parents {
-            return client.mk_dir(path).await.map_err(err);
+            return self
+                .with_session(&namespace, |client| {
+                    let inner = inner.clone();
+                    Box::pin(async move { client.mk_dir(inner).await.map_err(device) })
+                })
+                .await;
         }
         let mut current = String::new();
-        for part in path.split('/').filter(|p| !p.is_empty()) {
+        for part in inner.split('/').filter(|p| !p.is_empty()) {
             current.push('/');
             current.push_str(part);
-            match client.get_file_info_raw(current.clone()).await {
-                Ok(info) if info.get("st_ifmt").map(String::as_str) == Some("S_IFDIR") => {}
-                Ok(_) => return Err(permanent("AFC path component is not a directory")),
-                Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {
-                    client.mk_dir(current.clone()).await.map_err(err)?
+            let existing = self
+                .with_session(&namespace, |client| {
+                    let current = current.clone();
+                    Box::pin(async move {
+                        match client.get_file_info_raw(current).await {
+                            Ok(info) => Ok(Some(info)),
+                            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(None),
+                            Err(e) => Err(device(e)),
+                        }
+                    })
+                })
+                .await?;
+            match existing {
+                Some(info) if info.get("st_ifmt").map(String::as_str) == Some("S_IFDIR") => {}
+                Some(_) => return Err(permanent("AFC path component is not a directory")),
+                None => {
+                    let current = current.clone();
+                    self.with_session(&namespace, |client| {
+                        let current = current.clone();
+                        Box::pin(async move { client.mk_dir(current).await.map_err(device) })
+                    })
+                    .await?
                 }
-                Err(e) => return Err(err(e)),
             }
         }
         Ok(())
@@ -674,14 +1060,14 @@ mod tests {
             location("Apps", "/apps/com.example.reader"),
             Location::App {
                 bundle: "com.example.reader",
-                path: "/Documents".into()
+                path: "/".into()
             }
         );
         assert_eq!(
             location("Apps", "/Apps/com.example.reader/books/a"),
             Location::App {
                 bundle: "com.example.reader",
-                path: "/Documents/books/a".into()
+                path: "/books/a".into()
             }
         );
         assert_eq!(
@@ -694,7 +1080,7 @@ mod tests {
             location("Apps", &path),
             Location::App {
                 bundle: "other",
-                path: "/Documents/file".into()
+                path: "/file".into()
             }
         );
     }
@@ -712,6 +1098,8 @@ mod tests {
                 device_id: 0,
                 label: "test".into(),
             },
+            sessions: Default::default(),
+            documents_only: Default::default(),
         };
         for path in ["/", "/Apps", "/apps/com.example.reader"] {
             assert!(conn.refuse_virtual_removal(path).is_err());
