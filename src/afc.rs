@@ -35,6 +35,20 @@ fn permanent(message: impl Into<String>) -> anyhow::Error {
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
     permanent(format!("AFC: {e}"))
 }
+fn usbmux_connect_error(error: IdeviceError) -> anyhow::Error {
+    match error {
+        IdeviceError::Socket(error) => {
+            let hint = match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused =>
+                    "; usbmuxd may not be running; on some systems it stops when no devices are connected",
+                _ => "",
+            };
+            permanent(format!("AFC: cannot connect to usbmuxd: {error}{hint}"))
+        }
+        error => permanent(format!("AFC: cannot connect to usbmuxd: {error}")),
+    }
+}
+
 /// Tokio stream adapters flatten device errors into `io::Error`; treat those as
 /// transport failures so the session is rebuilt once.
 fn stream(e: std::io::Error) -> anyhow::Error {
@@ -86,6 +100,9 @@ fn harden(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     match error.downcast::<IdeviceError>() {
+        Ok(IdeviceError::Socket(error)) => {
+            permanent(format!("AFC: device socket I/O failed: {error}"))
+        }
         Ok(device) => permanent(format!("AFC: {device}")),
         Err(other) => other,
     }
@@ -93,7 +110,7 @@ fn harden(error: anyhow::Error) -> anyhow::Error {
 
 pub async fn devices() -> Result<Vec<(String, String)>> {
     let addr = UsbmuxdAddr::from_env_var().map_err(err)?;
-    let mut mux = addr.connect(1).await.map_err(err)?;
+    let mut mux = addr.connect(1).await.map_err(usbmux_connect_error)?;
     let devices = mux.get_devices().await.map_err(err)?;
     Ok(devices
         .into_iter()
@@ -143,7 +160,7 @@ fn resolve(cwd: &str, path: &str) -> Result<String> {
 // ReadPairRecord returns result 2 when no record exists. Do not treat other
 // daemon errors or malformed responses as a request to create a pairing.
 async fn record_missing(addr: &UsbmuxdAddr, udid: &str) -> Result<bool> {
-    let mut socket = addr.to_socket().await.map_err(err)?;
+    let mut socket = addr.to_socket().await.map_err(usbmux_connect_error)?;
     let mut request = plist::Dictionary::new();
     request.insert("MessageType".into(), "ReadPairRecord".into());
     request.insert("PairRecordID".into(), udid.into());
@@ -225,7 +242,7 @@ impl Afc {
                 .unwrap_or("Apps"),
         )?;
         let addr = UsbmuxdAddr::from_env_var().map_err(err)?;
-        let mut mux = addr.connect(1).await.map_err(err)?;
+        let mut mux = addr.connect(1).await.map_err(usbmux_connect_error)?;
         let devices = mux.get_devices().await.map_err(err)?;
         let device = devices
             .into_iter()
@@ -1187,6 +1204,47 @@ mod tests {
             .rename_file("/Apps/a/Documents/file", "/Apps/b/Documents/file", false)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn usbmux_connection_errors_show_the_os_error_and_use_a_specific_hint() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let error = usbmux_connect_error(IdeviceError::Socket(std::io::Error::from(kind)));
+            let message = error.to_string();
+            assert!(message.contains("cannot connect to usbmuxd"));
+            assert!(message.contains(&std::io::Error::from(kind).to_string()));
+            assert!(message.contains("no devices are connected"));
+            assert!(error.is::<NonRetryableError>());
+        }
+        let error = usbmux_connect_error(IdeviceError::Socket(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert!(error.to_string().contains("permission denied"));
+        assert!(!error.to_string().contains("no devices"));
+    }
+
+    #[tokio::test]
+    async fn missing_usbmux_socket_reports_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr =
+            UsbmuxdAddr::UnixSocket(dir.path().join("missing").to_string_lossy().into_owned());
+        let error = addr.connect(1).await.unwrap_err();
+        let message = usbmux_connect_error(error).to_string();
+        assert!(message.contains("cannot connect to usbmuxd"));
+        assert!(message.contains("no devices are connected"));
+        assert!(message.contains("No such file") || message.contains("not found"));
+    }
+
+    #[test]
+    fn device_socket_errors_include_the_underlying_io_error() {
+        let error = harden(anyhow::Error::new(IdeviceError::Socket(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        )));
+        assert!(error.to_string().contains("connection reset"));
+        assert!(error.is::<NonRetryableError>());
     }
 
     #[tokio::test]
