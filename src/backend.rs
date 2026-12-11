@@ -20,6 +20,14 @@ pub struct ConnectOptions {
     pub password: Option<crate::credentials::Password>,
 }
 
+/// Storage capacity reported by the remote endpoint, in bytes.
+pub struct SpaceInfo {
+    pub path: String,
+    pub total: Option<u64>,
+    pub available: Option<u64>,
+    pub read_only: bool,
+}
+
 #[async_trait]
 pub trait Connection: Send + Sync {
     fn protocol(&self) -> &'static str;
@@ -32,6 +40,13 @@ pub trait Connection: Send + Sync {
     }
     async fn list(&self, _path: &str, _output: &mut dyn ListingSink) -> Result<u64> {
         bail!("listing is not implemented for {}", self.protocol())
+    }
+    async fn space(&self, _path: &str) -> Result<Vec<SpaceInfo>> {
+        Err(NonRetryableError(format!(
+            "{} does not report available storage",
+            self.protocol()
+        ))
+        .into())
     }
     async fn stat_file(&self, _path: &str) -> Result<crate::transfer::RemoteFile> {
         Err(NonRetryableError(format!(
@@ -93,6 +108,12 @@ pub trait Connection: Send + Sync {
     /// automatic replay: a lost reply may mean the mutation already succeeded.
     async fn rename_file(&self, _source: &str, _destination: &str, _overwrite: bool) -> Result<()> {
         Err(NonRetryableError(format!("mv is not implemented for {}", self.protocol())).into())
+    }
+    /// Delete one exact path with a device-native recursive operation. Only
+    /// called for explicit recursive removal. Return false without modifying
+    /// anything to let xfer walk the tree instead.
+    async fn remove_tree(&self, _path: &str, _directory_hint: bool) -> Result<bool> {
+        Ok(false)
     }
     /// Select an exact path without following a final symlink for recursive removal.
     /// Backends must opt in only when directory deletion is non-recursive.

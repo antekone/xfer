@@ -1,6 +1,6 @@
 [package]
 name = "xfer"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.94"
 description = "Event-driven terminal transfer client scaffold"
@@ -41,7 +41,7 @@ quick-xml = { version = "0.37", features = ["async-tokio"] }
 base64 = "0.22"
 tower-service = "0.3"
 unicode-width = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
 libc = "0.2"
 openssh-sftp-client = "0.15.11"
 smb2 = "0.31"
@@ -53,6 +53,9 @@ idevice = { version = "=0.1.68", default-features = false, features = ["openssl"
 plist = "1"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+mtp-rs = "0.43.1"
+
 [build-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 prost-build = "0.14"
@@ -62,6 +65,9 @@ protox = "0.10"
 hyper = { version = "0.14", features = ["server"] }
 tokio = { version = "1", features = ["test-util"] }
 rcgen = "0.13"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+mtp-rs = { version = "0.43.1", features = ["virtual-device"] }
 
 [patch.crates-io]
 openssh-sftp-client = { path = "lib/openssh-sftp-client" }

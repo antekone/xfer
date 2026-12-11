@@ -85,6 +85,7 @@ fn infer_protocol(name: &str, bookmark: &Bookmark) -> Result<String> {
     Ok(match scheme.to_ascii_lowercase().as_str() {
         "sftp" => "sftp",
         "afc" => "afc",
+        "mtp" => "mtp",
         "s3" => "s3",
         "smb" => "smb",
         "dav" | "davs" | "webdav" | "webdavs" => "webdav",
@@ -293,8 +294,14 @@ mod tests {
         assert_eq!(entries["d"].protocol, "webdav");
         assert_eq!(entries["e"].protocol, "s3");
         assert_eq!(entries["f"].protocol, "webdav");
-        fs::write(&file, "[iphone]\nurl='afc://00008110-001615E11186401E'\n").unwrap();
-        assert_eq!(load(&file).unwrap()["iphone"].protocol, "afc");
+        fs::write(
+            &file,
+            "[iphone]\nurl='afc://00008110-001615E11186401E'\n[android]\nurl='mtp://Android123'\n",
+        )
+        .unwrap();
+        let devices = load(&file).unwrap();
+        assert_eq!(devices["iphone"].protocol, "afc");
+        assert_eq!(devices["android"].protocol, "mtp");
         // Scheme detection stays textual; later backend validation rejects
         // invalid URLs such as queries and fragments.
         fs::write(&file, "[g]\nurl='https://host?query'\n").unwrap();

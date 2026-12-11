@@ -1296,8 +1296,10 @@ mod tests {
 
     #[test]
     fn cd_completion_uses_daemon_rpc_and_quotes_paths_with_spaces() {
-        let result = complete_with_candidates("cd pho", &["photo album/"], false);
-        assert_eq!(shlex::split(&result).unwrap(), vec!["cd", "photo album/"]);
+        for input in ["cd ", "cd pho"] {
+            let result = complete_with_candidates(input, &["photo album/"], false);
+            assert_eq!(shlex::split(&result).unwrap(), vec!["cd", "photo album/"]);
+        }
     }
 
     #[test]

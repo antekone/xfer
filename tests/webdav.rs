@@ -41,6 +41,7 @@ enum Mode {
     SlowOnce,
     RedirectForeign,
     RedirectSlash,
+    Quota,
     MissingValidator,
     LastModifiedOnly,
     UnquotedTags,
@@ -163,7 +164,7 @@ async fn handle(
             format!("{}/", path.trim_end_matches('/'))
         }
     };
-    if mode == Mode::RedirectSlash && path != lookup {
+    if matches!(mode, Mode::RedirectSlash | Mode::Quota) && path != lookup {
         return Ok(Response::builder()
             .status(301)
             .header("location", href(&lookup))
@@ -172,6 +173,19 @@ async fn handle(
     }
     match method.as_str() {
         "PROPFIND" => {
+            if mode == Mode::Quota {
+                let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
+                if std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("quota-available-bytes")
+                {
+                    assert_eq!(call.depth.as_deref(), Some("0"));
+                    return Ok(response(207, format!(
+                        "<multistatus xmlns='DAV:'><response><href>{}</href><propstat><prop><quota-available-bytes>other value</quota-available-bytes></prop><status>HTTP/1.1 404 Not Found</status></propstat><propstat><prop><quota-available-bytes>524288</quota-available-bytes></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>",
+                        xml_escape(&href(&lookup))
+                    )));
+                }
+            }
             let state = state.lock().unwrap();
             let Some(node) = state.nodes.get(&lookup) else {
                 return Ok(response(404, "missing"));
@@ -549,6 +563,32 @@ impl DownloadSink for BytesSink {
         self.0.extend_from_slice(bytes);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn quota_uses_depth_zero_and_keeps_the_request_body_on_redirect() {
+    let server = Fixture::start(false);
+    let connection = server.connect().await;
+    assert!(connection
+        .space(".")
+        .await
+        .err()
+        .unwrap()
+        .is::<NonRetryableError>());
+    server.mode(Mode::Quota);
+    let rows = connection.space("dir").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].available, Some(524_288));
+    assert_eq!(rows[0].total, None);
+    let state = server.state.lock().unwrap();
+    let paths = state
+        .calls
+        .iter()
+        .rev()
+        .take(2)
+        .map(|call| (call.path.as_str(), call.depth.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(paths, [("/dav/dir/", Some("0")), ("/dav/dir", Some("0"))]);
 }
 
 #[tokio::test]

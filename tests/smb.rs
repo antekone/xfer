@@ -280,6 +280,11 @@ async fn smb_guest_navigation_listing_download_upload_and_mkdir() {
     };
     let mut connection = Smb.connect(server.options(false, "share")).await.unwrap();
     assert_eq!(connection.pwd().unwrap(), "/share/");
+    let space = connection.space(".").await.unwrap();
+    assert_eq!(space.len(), 1);
+    assert_eq!(space[0].path, "/share/");
+    assert!(space[0].total.unwrap() > 0);
+    assert!(space[0].available.unwrap() <= space[0].total.unwrap());
     let mut records = Records::default();
     connection.list("", &mut records).await.unwrap();
     assert!(records.entries.iter().any(|entry| matches!(entry, Content::Directory(info) if info.name == "photos" && info.unix.is_none())));

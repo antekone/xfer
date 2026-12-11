@@ -32,6 +32,7 @@ xfer supports these backends:
 | --- | --- | --- | --- |
 | S3 and S3-compatible storage | `s3://`, `http://`, `https://` | browse, `ls`, `get`, `cat`, `mirror` | `put`, `mirror-upload`, `mkdir`, `rm`, `mv` |
 | AFC (iPhone) | `afc://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
+| MTP (Android, Linux and macOS) | `mtp://` | browse, `ls`, `get`, `cat`, `du`, `mirror` | `put`, `mirror-upload`, `mkdir`, `rm`, `mv` |
 | SFTP | `sftp://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 | SMB | `smb://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
 | WebDAV | `http://`, `https://`, `dav://`, `davs://`, `webdav://`, `webdavs://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
@@ -76,6 +77,47 @@ whether a destination exists, but AFC does not provide an atomic no-overwrite
 operation; do not modify the same destination concurrently from another app.
 On Linux, install and start usbmuxd and configure USB permissions. macOS and
 FreeBSD support depends on their usbmuxd service and has not yet been tested.
+
+Use `df` or `df -h` to check the available space before an upload. SFTP,
+SMB, AFC, and MTP can report storage capacity. WebDAV can report available
+quota if the server provides it. S3 has no standard free-space query.
+
+## Android over USB
+
+Unlock the device and select **File transfer** in its USB settings. Run
+`devices`, then open the `mtp://` URL it lists. For example:
+
+```text
+xfer> devices
+xfer> open mtp://Android123
+xfer> ls
+xfer> cd "Internal shared storage"
+xfer> ls Download
+```
+
+You can save the URL in a bookmark without a `type` field. xfer uses the
+USB serial number when it is unique and safe to use in a URL. Otherwise it
+uses a `usb-…` ID tied to the USB port. If you move the device to another
+port, run `devices` again to get the new URL.
+
+Each shared storage volume appears as a directory at `/`. Enter a volume
+before you write files. MTP does not expose private app data. Resume,
+renaming, moving files, and writes depend on what the device and storage
+support. If the device reports a modification time without a timezone,
+xfer assumes the computer's local timezone.
+
+`rm -r` asks the device to delete the entire selected folder. It cannot
+delete a storage volume, and plain `rm` cannot delete a folder. Do not
+change a folder while xfer deletes it.
+
+Overwrite checks are not atomic. Do not change the same files from another
+app during an upload or move. If replacement fails, xfer can leave an
+`xfer-upload-…`, `xfer-move-…`, or `xfer-backup-…` file. Check the names
+shown in the error before you retry or remove these files.
+
+MTP does not require USB debugging or libmtp. On Linux, configure USB
+permissions if xfer cannot open the device. Close or unmount other apps'
+connections to the device before you open it in xfer.
 
 ## Getting started
 
@@ -282,7 +324,7 @@ For implementation and IPC details, see [docs/ipc.md](docs/ipc.md).
 
 ## Publishing a release
 
-Push a tag such as `v0.4.0` to trigger the release workflow. It runs the test
+Push a tag such as `v0.6.0` to trigger the release workflow. It runs the test
 suite on Linux, macOS, and FreeBSD before building archives containing the
 binary and manual. If the tests and builds pass, it publishes the archives along with a PDF
 manual, SHA-256 checksums and automatically generated release notes. Some
@@ -291,8 +333,8 @@ integration tests skip when their external test servers are unavailable.
 For example:
 
 ```sh
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 ## License

@@ -274,6 +274,13 @@ fn interactive_password_sftp_navigation_listing_completion_and_resumed_download(
     daemon.connect("test-secret", true);
     let home = format!("{}/", daemon.remote().display());
     assert!(daemon.command("status").contains(&format!("CWD: {home}")));
+    let response = daemon.command("df");
+    let space = daemon.finish(response, true).join("\n");
+    let row = space.lines().find(|line| line.ends_with(&home)).unwrap();
+    let mut fields = row.split_whitespace();
+    let free = fields.next().unwrap().parse::<u64>().unwrap();
+    let total = fields.next().unwrap().parse::<u64>().unwrap();
+    assert!(total > 0 && free <= total);
     let response = daemon.command("ls -lF");
     let listing = daemon.finish(response, true).join("\n");
     assert!(listing.contains("hello world.txt"));
@@ -300,7 +307,12 @@ fn interactive_password_sftp_navigation_listing_completion_and_resumed_download(
     let reference = reference.split_whitespace().collect::<Vec<_>>();
     assert!(fields[1] == reference[2] || fields[1] == metadata.uid().to_string());
     assert!(fields[2] == reference[3] || fields[2] == metadata.gid().to_string());
-    assert_eq!(&fields[3..7], &["[2009-02-13", "23:31:30", "UTC]", "18"]);
+    let local_date = chrono::DateTime::<chrono::Utc>::from(metadata.modified().unwrap())
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S %:z")
+        .to_string();
+    assert_eq!(fields[3..6].join(" "), format!("[{local_date}]"));
+    assert_eq!(fields[6], "18");
     let link_line = listing
         .lines()
         .find(|line| line.ends_with("linked photos/"))

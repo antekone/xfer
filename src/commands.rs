@@ -19,6 +19,7 @@ pub(crate) mod cat;
 pub(crate) mod cd;
 pub(crate) mod connect;
 pub(crate) mod devices;
+pub(crate) mod df;
 pub(crate) mod du;
 pub(crate) mod get;
 pub(crate) mod ls;
@@ -221,6 +222,7 @@ pub static COMMANDS: &[&dyn Command] = &[
     &mkdir::Mkdir,
     &mv::Mv,
     &rm::Rm,
+    &df::Df,
     &du::Du,
     &get::Get,
     &put::Put,

@@ -231,9 +231,6 @@ impl CachedConnection {
             }
         };
         let mut names = BTreeSet::new();
-        if "../".starts_with(prefix) {
-            names.insert(format!("{parent}../"));
-        }
         for entry in snapshot.entries.iter() {
             let (name, directory) = match entry {
                 Content::Directory(info) => (&info.name, true),
@@ -241,7 +238,7 @@ impl CachedConnection {
                 Content::File(info) if include_files => (&info.name, false),
                 _ => continue,
             };
-            if name.starts_with(prefix) {
+            if name.trim_end_matches('/') != ".." && name.starts_with(prefix) {
                 let slash = if directory && !name.ends_with('/') {
                     "/"
                 } else {
@@ -274,6 +271,9 @@ impl Connection for CachedConnection {
     }
     fn resolve_directory(&self, path: Option<&str>) -> Result<String> {
         self.inner.resolve_directory(path)
+    }
+    async fn space(&self, path: &str) -> Result<Vec<crate::backend::SpaceInfo>> {
+        self.inner.space(path).await
     }
     async fn stat_file(&self, path: &str) -> Result<crate::transfer::RemoteFile> {
         self.inner.stat_file(path).await
@@ -320,6 +320,12 @@ impl Connection for CachedConnection {
         // old completions behind. The daemon serializes connection operations.
         self.cache.lock().unwrap().clear();
         let result = self.inner.create_directory(path, parents).await;
+        self.cache.lock().unwrap().clear();
+        result
+    }
+    async fn remove_tree(&self, path: &str, directory_hint: bool) -> Result<bool> {
+        self.cache.lock().unwrap().clear();
+        let result = self.inner.remove_tree(path, directory_hint).await;
         self.cache.lock().unwrap().clear();
         result
     }
@@ -489,7 +495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completion_uses_cache_and_only_suggests_directories_buckets_and_parent() {
+    async fn completion_uses_cache_and_only_suggests_directories_and_buckets() {
         let (connection, calls, _, _) = connection();
         assert_eq!(
             connection
@@ -497,7 +503,7 @@ mod tests {
                 .await
                 .unwrap()
                 .candidates,
-            vec!["../", "archive/", "photos/"]
+            vec!["archive/", "photos/"]
         );
         assert_eq!(
             connection
@@ -506,14 +512,6 @@ mod tests {
                 .unwrap()
                 .candidates,
             vec!["photos/"]
-        );
-        assert_eq!(
-            connection
-                .complete_directories("..")
-                .await
-                .unwrap()
-                .candidates,
-            vec!["../"]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -528,6 +526,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_completion_ignores_parent_entries_but_accepts_typed_parent_paths() {
+        let (connection, _, contents, _) = connection();
+        *contents.lock().unwrap() = vec![directory(".."), directory("../"), directory("photos/")];
+        assert_eq!(
+            connection
+                .complete_directories("")
+                .await
+                .unwrap()
+                .candidates,
+            vec!["photos/"]
+        );
+        assert!(connection
+            .complete_directories("..")
+            .await
+            .unwrap()
+            .candidates
+            .is_empty());
+        assert_eq!(
+            connection
+                .complete_directories("../")
+                .await
+                .unwrap()
+                .candidates,
+            vec!["../photos/"]
+        );
+        assert_eq!(
+            connection.complete_paths("").await.unwrap().candidates,
+            vec!["photos/"]
+        );
+    }
+
+    #[tokio::test]
     async fn ls_completion_includes_files_and_shares_cache_with_cd() {
         let (connection, calls, _, _) = connection();
         assert_eq!(
@@ -536,11 +566,11 @@ mod tests {
                 .await
                 .unwrap()
                 .candidates,
-            vec!["../", "archive/", "photos/"]
+            vec!["archive/", "photos/"]
         );
         assert_eq!(
             connection.complete_paths("").await.unwrap().candidates,
-            vec!["../", "archive/", "photos.txt", "photos/"]
+            vec!["archive/", "photos.txt", "photos/"]
         );
         assert_eq!(
             connection.complete_paths("pho").await.unwrap().candidates,
@@ -573,7 +603,7 @@ mod tests {
                 .await
                 .unwrap()
                 .candidates,
-            vec!["../", "new/"]
+            vec!["new/"]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -644,7 +674,7 @@ mod tests {
             .collect();
         let result = connection.complete_directories("").await.unwrap();
         assert!(result.truncated);
-        assert_eq!(result.candidates.len(), MAX_ENTRIES + 1); // includes ../
+        assert_eq!(result.candidates.len(), MAX_ENTRIES);
         connection.complete_directories("").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let mut all = Collect::default();
@@ -735,7 +765,7 @@ mod tests {
             );
             assert_eq!(
                 cached.complete_paths("").await.unwrap().candidates,
-                vec!["../", "before"]
+                vec!["before"]
             );
             if mode == 2 {
                 assert!(tokio::time::timeout(
@@ -752,7 +782,7 @@ mod tests {
             }
             assert_eq!(
                 cached.complete_paths("").await.unwrap().candidates,
-                vec!["../", "after"]
+                vec!["after"]
             );
             assert_eq!(calls.load(Ordering::Relaxed), 2);
         }

@@ -1,4 +1,4 @@
-.TH XFER 1 "" "xfer 0.4.0" "General Commands Manual"
+.TH XFER 1 "" "xfer 0.6.0" "General Commands Manual"
 .SH NAME
 xfer \- interactive remote file transfer client
 .SH SYNOPSIS
@@ -23,9 +23,10 @@ xfer \- interactive remote file transfer client
 .SH DESCRIPTION
 .B xfer
 is an interactive, terminal-based file transfer program for S3 and
-S3-compatible storage, SFTP, SMB, WebDAV, and iPhone AFC. It provides a command prompt,
-remote and local working directories, listings, recursive transfers,
-completion, a file selector, a pager, and job control.
+S3-compatible storage, SFTP, SMB, WebDAV, iPhone AFC, and Android MTP.
+It provides a command prompt, remote and local working directories,
+listings, recursive transfers, completion, a file selector, a pager,
+and job control.
 .PP
 Without arguments, xfer starts a new per-session daemon and attaches the
 terminal to it. Establish a connection with the
@@ -210,7 +211,8 @@ and
 .BR BOOKMARKS .
 .TP
 .B devices
-List connected AFC devices with their protocol and URL.
+List connected AFC and MTP devices with their protocol and URL.
+MTP is available on Linux and macOS.
 .TP
 .B detach
 Detach the terminal. Running daemon jobs continue; the daemon remains
@@ -219,6 +221,18 @@ only while jobs are running. Reattach using
 .TP
 .B disconnect
 Release the active backend connection.
+.TP
+.B df \fR[\fB\-h\fR] [\fB\-\-\fR] [\fIpath\fR]
+Show available storage and total capacity for a remote path. The default
+path is the current remote directory. Use
+.B \-h
+for human-readable sizes.
+SFTP requires the statvfs@openssh.com extension. SMB reports space for the
+selected share. AFC reports space for the filesystem, not an app quota.
+MTP reports space for the selected volume, or each visible volume at /.
+WebDAV requires DAV:quota-available-bytes and does not report total capacity.
+S3 does not report free space. These values do not guarantee that an upload
+will fit or that the user can write to the path.
 .TP
 .B du \fR[\fB\-sh\fR] [\fB\-\-\fR] [\fIpath\fR...]
 Recursively report remote apparent byte usage, not allocated disk blocks.
@@ -272,7 +286,8 @@ Default options come from
 Append file-type indicators.
 .TP
 .B \-l
-Use the long listing format.
+Use the long listing format. Show timestamps in the local timezone, with
+their UTC offset.
 .TP
 .B \-a
 Include hidden entries.
@@ -370,10 +385,13 @@ Delete exact remote paths. Without
 only files are removed.
 .B WARNING: \-r recursively deletes directories and their contents. This is
 dangerous and cannot be undone.
-Recursive deletion is supported for AFC, SFTP, SMB and S3; WebDAV recursive deletion
-is not supported because a collection DELETE can recursively remove newly
-created children. Symlinks are not followed by SFTP; SMB reparse points are
-refused. Do not modify a remote tree concurrently with recursive deletion.
+Recursive deletion is supported for AFC, SFTP, SMB, S3, and MTP.
+For MTP, the device deletes the selected directory tree in one operation;
+.B \-f
+can continue with the next operand, not with individual children.
+WebDAV recursive deletion is not supported. Symlinks are not followed by
+SFTP; SMB reparse points are refused. Do not modify a remote tree
+concurrently with recursive deletion.
 By default, stop on the first error.
 .B \-f
 continues after errors, reports them, and leaves the job failed if any occurred;
@@ -412,6 +430,23 @@ The virtual name is set by afc:apps-directory. If it conflicts with a media-root
 entry, xfer refuses the connection; select another name and reconnect.
 Upload and rename destination checks are not atomic; do not modify the
 same destination concurrently from another app.
+.TP
+.B mtp://\fIdevice-id
+Connect to an MTP device over USB on Linux or macOS. Unlock the device and
+select File transfer. Use
+.B devices
+to find the URL. If the device has no unique serial number that can be used
+in a URL, xfer uses an ID tied to the USB port.
+The root lists shared storage volumes as directories. Enter a volume before
+you write files. MTP does not expose private app data. Resume requires a
+device that supports partial reads. Writes, renames, and moves depend on the
+device and storage. xfer cannot remove a storage volume.
+If the device reports a modification time without a timezone, xfer assumes
+the computer's local timezone.
+Overwrite checks are not atomic. Do not change the same file from another
+app during an upload or move. If replacement fails, xfer can leave
+temporary or backup files. Check the names in the error before you retry.
+If another app has the device open, close or unmount its connection first.
 .TP
 .B s3://\fIbucket
 Use S3 with the default AWS credential chain unless bookmark credentials
@@ -653,8 +688,9 @@ may be
 .BR sftp ,
 .BR smb ,
 .BR webdav ,
+.BR afc ,
 or
-.BR afc .
+.BR mtp .
 When omitted, the type is inferred from the URL and S3-specific fields.
 Unknown fields are rejected.
 .PP
@@ -809,6 +845,7 @@ $ xfer
 xfer> open home
 xfer[sftp:/home/alice/]> ls
 xfer[sftp:/home/alice/]> get report.pdf
+xfer[sftp:/home/alice/]> df -h
 xfer[sftp:/home/alice/]> put local-notes.txt
 .RE
 .fi
@@ -831,6 +868,22 @@ Use the device ID shown by
 .B devices
 in the URL or in a bookmark. When pairing is needed, unlock the phone, tap
 Trust, and enter its passcode. The connection uses the system usbmuxd service.
+.PP
+Connect to an unlocked Android device in File transfer mode, list its
+storage volumes, and check the available space:
+.PP
+.nf
+.RS
+xfer> devices
+xfer> open mtp://Android123
+xfer[mtp:/]> ls
+xfer[mtp:/]> df -h /
+.RE
+.fi
+.PP
+Use the MTP URL shown by
+.BR devices .
+The USB interface can be open in only one app or xfer session at a time.
 .PP
 Resume a download and recursively copy a directory:
 .PP

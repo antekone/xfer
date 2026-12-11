@@ -8,7 +8,7 @@
 //! Async HTTP/WebDAV transport. Listings are namespace-aware streaming XML;
 //! file bodies are bounded streams, never whole-file allocations.
 use crate::{
-    backend::{Backend, ConnectOptions, Connection},
+    backend::{Backend, ConnectOptions, Connection, SpaceInfo},
     bookmarks::Bookmark,
     core::{SettingValue, Settings},
     credentials::Password,
@@ -62,6 +62,8 @@ const CHUNK: usize = 64 * 1024;
 const XML_TOKEN: usize = 1024 * 1024;
 const FIELD: usize = 64 * 1024;
 const PROPERTIES: &str = "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>";
+const QUOTA_PROPERTIES: &str =
+    "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:quota-available-bytes/></d:prop></d:propfind>";
 fn permanent(message: impl Into<String>) -> anyhow::Error {
     NonRetryableError(message.into()).into()
 }
@@ -364,9 +366,20 @@ impl WebdavConnection {
     async fn request(
         &self,
         method: Method,
+        url: Url,
+        headers: HeaderMap,
+        body: Body,
+    ) -> Result<Response<Incoming>> {
+        self.request_with_replay(method, url, headers, body, None)
+            .await
+    }
+    async fn request_with_replay(
+        &self,
+        method: Method,
         mut url: Url,
         headers: HeaderMap,
         body: Body,
+        replay: Option<&'static str>,
     ) -> Result<Response<Incoming>> {
         let mut body = Some(body);
         for attempt in 0..=3 {
@@ -410,10 +423,8 @@ impl WebdavConnection {
                     "WebDAV redirects may only canonicalize a same-origin trailing slash",
                 ));
             }
-            // PROPFIND's fixed body is replayable; never replay file uploads.
-            if method.as_str() == "PROPFIND" {
-                body = Some(full_body(Bytes::from_static(PROPERTIES.as_bytes())));
-            }
+            // Replay only the original static XML body, never an upload.
+            body = replay.map(|xml| full_body(Bytes::from_static(xml.as_bytes())));
             url = next;
         }
         unreachable!()
@@ -424,6 +435,48 @@ impl WebdavConnection {
         directory: bool,
         depth: u8,
         emit: &mut (dyn FnMut(Entry) -> Result<()> + Send),
+    ) -> Result<()> {
+        self.propfind_props(
+            path,
+            directory,
+            depth,
+            PROPERTIES,
+            &mut |location, props| {
+                let directory = props
+                    .directory
+                    .ok_or_else(|| permanent("WebDAV omitted DAV:resourcetype"))?;
+                let size = props
+                    .size
+                    .map(|value| value.trim().parse::<u64>().map_err(|_| invalid_xml()))
+                    .transpose()?;
+                let modified = props
+                    .modified
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| parse_date(&value))
+                    .transpose()?;
+                let etag = props
+                    .etag
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| property_etag(value.trim()))
+                    .transpose()?;
+                emit(Entry {
+                    location,
+                    directory,
+                    size,
+                    modified,
+                    etag,
+                })
+            },
+        )
+        .await
+    }
+    async fn propfind_props(
+        &self,
+        path: &Location,
+        directory: bool,
+        depth: u8,
+        properties: &'static str,
+        emit: &mut (dyn FnMut(Location, Props) -> Result<()> + Send),
     ) -> Result<()> {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -436,11 +489,12 @@ impl WebdavConnection {
         );
         let url = path.url(&self.base, directory);
         let response = self
-            .request(
+            .request_with_replay(
                 Method::from_bytes(b"PROPFIND").unwrap(),
                 url.clone(),
                 headers,
-                full_body(Bytes::from_static(PROPERTIES.as_bytes())),
+                full_body(Bytes::from_static(properties.as_bytes())),
+                Some(properties),
             )
             .await?;
         if response.status() != StatusCode::MULTI_STATUS {
@@ -480,34 +534,7 @@ impl WebdavConnection {
                         "WebDAV returned a resource outside the requested depth",
                     ));
                 }
-                let directory = raw
-                    .props
-                    .directory
-                    .ok_or_else(|| permanent("WebDAV omitted DAV:resourcetype"))?;
-                let size = raw
-                    .props
-                    .size
-                    .map(|value| value.trim().parse::<u64>().map_err(|_| invalid_xml()))
-                    .transpose()?;
-                let modified = raw
-                    .props
-                    .modified
-                    .filter(|value| !value.trim().is_empty())
-                    .map(|value| parse_date(&value))
-                    .transpose()?;
-                let etag = raw
-                    .props
-                    .etag
-                    .filter(|value| !value.trim().is_empty())
-                    .map(|value| property_etag(value.trim()))
-                    .transpose()?;
-                emit(Entry {
-                    location,
-                    directory,
-                    size,
-                    modified,
-                    etag,
-                })
+                emit(location, raw.props)
             },
         )
         .await
@@ -759,6 +786,33 @@ impl Connection for WebdavConnection {
         self.cwd = location;
         Ok(())
     }
+    async fn space(&self, path: &str) -> Result<Vec<SpaceInfo>> {
+        let location = self.cwd.resolve(path)?;
+        let directory = directory_input(path);
+        let mut props = None;
+        self.propfind_props(&location, directory, 0, QUOTA_PROPERTIES, &mut |_, next| {
+            if props.replace(next).is_some() {
+                return Err(permanent("duplicate WebDAV quota response"));
+            }
+            Ok(())
+        })
+        .await?;
+        let available = props
+            .and_then(|props| props.quota_available)
+            .ok_or_else(|| {
+                permanent("WebDAV server did not report DAV:quota-available-bytes for this path")
+            })?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| permanent("invalid WebDAV quota-available-bytes value"))?;
+        Ok(vec![SpaceInfo {
+            path: location.display(directory),
+            total: None,
+            available: Some(available),
+            read_only: false,
+        }])
+    }
+
     async fn list(&self, path: &str, output: &mut dyn ListingSink) -> Result<u64> {
         let location = self.cwd.resolve(path)?;
         let entry = self.stat(&location, directory_input(path)).await?;
@@ -1270,6 +1324,7 @@ struct Props {
     size: Option<String>,
     modified: Option<String>,
     etag: Option<String>,
+    quota_available: Option<String>,
 }
 impl Props {
     fn merge(&mut self, other: Self) {
@@ -1284,6 +1339,9 @@ impl Props {
         }
         if other.etag.is_some() {
             self.etag = other.etag;
+        }
+        if other.quota_available.is_some() {
+            self.quota_available = other.quota_available;
         }
     }
 }
@@ -1309,7 +1367,7 @@ fn leaf(stack: &[Vec<u8>]) -> bool {
             )
             && matches!(
                 stack[4].as_slice(),
-                b"getcontentlength" | b"getlastmodified" | b"getetag"
+                b"getcontentlength" | b"getlastmodified" | b"getetag" | b"quota-available-bytes"
             ))
 }
 fn status(text: &str) -> Result<u16> {
@@ -1456,6 +1514,7 @@ async fn parse_xml(
                         b"getcontentlength" => props.size = Some(value),
                         b"getlastmodified" => props.modified = Some(value),
                         b"getetag" => props.etag = Some(value),
+                        b"quota-available-bytes" => props.quota_available = Some(value),
                         _ => {}
                     }
                 }

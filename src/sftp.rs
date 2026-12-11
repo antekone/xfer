@@ -7,7 +7,7 @@
 
 //! SFTP v3 over the installed OpenSSH client. No remote shell commands are used.
 use crate::{
-    backend::{Backend, ConnectOptions, Connection},
+    backend::{Backend, ConnectOptions, Connection, SpaceInfo},
     core::{SettingValue, Settings},
     error::NonRetryableError,
     listing::{Content, DirectoryInfo, FileInfo, ListingSink, UnixMetadata},
@@ -821,6 +821,34 @@ impl Connection for SftpConnection {
 
     fn prompt_host(&self) -> String {
         self.recipe.target.host.clone()
+    }
+
+    async fn space(&self, path: &str) -> Result<Vec<SpaceInfo>> {
+        let path = self.resolve_listing_path(path)?;
+        let lease = self.acquire().await?;
+        let result = async {
+            let client = &lease.session.sftp;
+            if !client.support_statvfs() {
+                return Err(permanent(
+                    "SFTP server does not support statvfs@openssh.com",
+                ));
+            }
+            let stats = operation(client.fs().statvfs(&path)).await?;
+            let bytes = |blocks: u64| {
+                blocks
+                    .checked_mul(stats.frsize)
+                    .filter(|_| stats.frsize != 0)
+                    .ok_or_else(|| permanent("invalid SFTP filesystem capacity"))
+            };
+            Ok(vec![SpaceInfo {
+                path,
+                total: Some(bytes(stats.blocks)?),
+                available: Some(bytes(stats.bavail)?),
+                read_only: stats.flag & 1 != 0, // SSH_FXE_STATVFS_ST_RDONLY
+            }])
+        }
+        .await;
+        lease.finish(result)
     }
 
     async fn list(&self, path: &str, output: &mut dyn ListingSink) -> Result<u64> {

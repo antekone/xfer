@@ -7,7 +7,7 @@
 
 //! Apple File Conduit over usbmuxd.
 use crate::{
-    backend::{Backend, ConnectOptions, Connection},
+    backend::{Backend, ConnectOptions, Connection, SpaceInfo},
     core::{SettingValue, Settings},
     error::NonRetryableError,
     listing::{Content, DirectoryInfo, FileInfo, ListingSink},
@@ -703,6 +703,31 @@ impl Connection for AfcConnection {
         self.cwd = path;
         Ok(())
     }
+    async fn space(&self, path: &str) -> Result<Vec<SpaceInfo>> {
+        let path = resolve(&self.cwd, path)?;
+        let (namespace, inner) = self.route(&path)?;
+        let info = self
+            .with_session(&namespace, |client| {
+                let inner = inner.clone();
+                Box::pin(async move {
+                    if inner != "/" {
+                        client.get_file_info_raw(inner).await.map_err(device)?;
+                    }
+                    client.get_device_info_raw().await.map_err(device)
+                })
+            })
+            .await?;
+        let bytes = |key| info.get(key).and_then(|value| value.parse::<u64>().ok());
+        let available = bytes("FSFreeBytes")
+            .ok_or_else(|| permanent("AFC device did not report free space"))?;
+        Ok(vec![SpaceInfo {
+            path,
+            total: bytes("FSTotalBytes"),
+            available: Some(available),
+            read_only: false,
+        }])
+    }
+
     async fn list(&self, path: &str, output: &mut dyn ListingSink) -> Result<u64> {
         let path = resolve(&self.cwd, path)?;
         if matches!(location(&self.apps_directory, &path), Location::Apps) {

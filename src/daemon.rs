@@ -179,6 +179,8 @@ impl Daemon {
         crate::cache::CacheOptions::register(&mut settings);
         let backends: Vec<Box<dyn Backend>> = vec![
             Box::new(crate::afc::Afc),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Box::new(crate::mtp::Mtp),
             Box::new(Sftp),
             Box::new(S3),
             Box::new(Smb),

@@ -19,6 +19,8 @@ pub mod error;
 pub mod ipc;
 pub mod listing;
 pub mod local_shell;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mtp;
 pub mod paths;
 pub mod s3;
 pub mod sftp;

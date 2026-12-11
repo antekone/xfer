@@ -91,6 +91,13 @@ impl Client {
             Self::Anonymous(client) => smb2::client::list_shares(&mut client.0).await,
         }
     }
+    pub(super) async fn fs_info(&mut self, tree: &mut Tree) -> smb2::Result<smb2::FsInfo> {
+        match self {
+            Self::Named(client) => client.fs_info(tree).await,
+            Self::Anonymous(client) => tree.fs_info(&mut client.0).await,
+        }
+    }
+
     pub(super) async fn stat(&mut self, tree: &mut Tree, path: &str) -> smb2::Result<FileInfo> {
         match self {
             Self::Named(client) => client.stat(tree, path).await,

@@ -120,9 +120,9 @@ fn execute(context: &mut CommandContext<'_>, parser: &ParserContext<'_>) -> Resu
                         active.remove_file(&path).await
                     }
                     .map_err(|error| {
-                        error.context(format!(
-                            "{label}: not retried; inspect the remote path before repeating"
-                        ))
+                        anyhow::anyhow!(
+                            "{label}: {error:#}; not retried; inspect the remote path before repeating"
+                        )
                     })
                 }
                 .await;
@@ -142,9 +142,9 @@ fn execute(context: &mut CommandContext<'_>, parser: &ParserContext<'_>) -> Resu
     Ok(CommandResult::JobStarted(id))
 }
 
-// Mutations are deliberately sequential and never retried. Re-check every
-// directory with lstat semantics before descending, and remove directories only
-// after their children. Backends opt in explicitly to these safety guarantees.
+// Mutations are sequential and never retried. If the backend does not
+// handle explicit recursive removal, re-check each directory before descending
+// and remove it only after its children.
 async fn remove_recursive(
     connection: &dyn crate::backend::Connection,
     root: &str,
@@ -159,6 +159,9 @@ async fn remove_recursive(
         Directory(String),
     }
     validate_file_path(root)?;
+    if connection.remove_tree(root, directory_hint).await? {
+        return Ok(());
+    }
     let mut pending = vec![Work::Select(root.to_owned(), directory_hint)];
     let mut failures = 0usize;
     while let Some(work) = pending.pop() {

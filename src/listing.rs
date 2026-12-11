@@ -10,7 +10,7 @@
 //! Backends emit records incrementally, keeping large/paginated listings bounded.
 //! A sink can render them, collect a page, or feed a future completion/picker UI.
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,8 +128,12 @@ pub fn render_with_options(content: &Content, options: DisplayOptions) -> String
         return name;
     }
     let date = date
-        .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_else(|| format!("{:>23}", "-"));
+        .map(|date| {
+            date.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{:>26}", "-"));
     let size = if options.human_readable {
         size.map(human_size).unwrap_or_else(|| "-".into())
     } else {
@@ -229,6 +233,13 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    fn local_date() -> String {
+        date()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %:z")
+            .to_string()
+    }
+
     #[test]
     fn dates_sizes_and_names_are_aligned_across_entry_types() {
         let file = render(&Content::File(FileInfo {
@@ -247,7 +258,7 @@ mod tests {
             name: "src/".into(),
             modified: None,
         }));
-        assert_eq!(file, "[2026-10-16 13:22:00 UTC]       4096  notes.txt");
+        assert_eq!(file, format!("[{}]       4096  notes.txt", local_date()));
         assert_eq!(file.find("notes.txt"), bucket.find("archive/"));
         assert_eq!(file.find("notes.txt"), directory.find("src/"));
         assert!(!directory.ends_with("src//"));
@@ -365,7 +376,7 @@ mod tests {
             });
             assert_eq!(
                 render_with_options(&entry, options),
-                format!("[2026-10-16 13:22:00 UTC] {expected:>10}  file")
+                format!("[{}] {expected:>10}  file", local_date())
             );
             assert_eq!(
                 render_with_options(
@@ -430,19 +441,8 @@ mod tests {
             }),
         });
         let line = render(&entry);
-        assert_eq!(
-            line.split_whitespace().collect::<Vec<_>>(),
-            vec![
-                "-rw-r-----",
-                "1000",
-                "1001",
-                "[2026-10-16",
-                "13:22:00",
-                "UTC]",
-                "4096",
-                "notes.txt",
-            ]
-        );
+        let expected = format!("-rw-r----- 1000 1001 [{}] 4096 notes.txt", local_date());
+        assert!(line.split_whitespace().eq(expected.split_whitespace()));
         assert_eq!(
             serde_json::from_str::<Content>(&serde_json::to_string(&entry).unwrap()).unwrap(),
             entry

@@ -9,7 +9,7 @@
 //! worker threads. Failed/cancelled sessions are replaced lazily by outer retries.
 mod client;
 use crate::{
-    backend::{Backend, ConnectOptions, Connection},
+    backend::{Backend, ConnectOptions, Connection, SpaceInfo},
     core::{SettingValue, Settings},
     credentials::Password,
     error::NonRetryableError,
@@ -689,6 +689,34 @@ impl Connection for SmbConnection {
         let result = async { remote_file(&lease.get().stat(&target).await?) }.await;
         lease.finish(result)
     }
+    async fn space(&self, path: &str) -> Result<Vec<SpaceInfo>> {
+        let target = self.cwd.resolve(path)?;
+        let share = target
+            .share
+            .as_deref()
+            .ok_or_else(|| permanent("select an SMB share first"))?;
+        let mut lease = self.acquire().await?;
+        let result = async {
+            let session = lease.get();
+            if target.path.is_empty() {
+                session.select(share).await?;
+            } else {
+                session.stat(&target).await?;
+            }
+            let timeout = session.options.io_timeout;
+            let (client, tree) = session.parts();
+            let stats = call(timeout, client.fs_info(tree)).await?;
+            Ok(vec![SpaceInfo {
+                path: format!("/{share}/"),
+                total: Some(stats.total_bytes),
+                available: Some(stats.free_bytes),
+                read_only: false,
+            }])
+        }
+        .await;
+        lease.finish(result)
+    }
+
     async fn list(&self, path: &str, output: &mut dyn ListingSink) -> Result<u64> {
         let target = self.cwd.resolve(path)?;
         let mut lease = self.acquire().await?;
