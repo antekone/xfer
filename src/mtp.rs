@@ -37,6 +37,16 @@ fn device_error(e: mtp_rs::Error) -> anyhow::Error {
     }
 }
 
+fn connect_error(e: mtp_rs::Error) -> anyhow::Error {
+    match e {
+        mtp_rs::Error::Timeout => error(
+            "connection timed out; unlock the device and select File transfer. \
+             If mtp-detect is installed, run it in another terminal and wait for it to exit before you retry",
+        ),
+        _ => device_error(e),
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 1024
@@ -222,7 +232,7 @@ impl Backend for Mtp {
         } else {
             MtpDevice::open_by_serial(id).await
         }
-        .map_err(device_error)?;
+        .map_err(connect_error)?;
 
         let storages = match device.storages().await {
             Ok(storages) if !storages.is_empty() => storages,
@@ -230,7 +240,7 @@ impl Backend for Mtp {
                 let _ = device.close().await;
                 return Err(match result {
                     Ok(_) => error("no storage available; unlock the device and allow file access"),
-                    Err(e) => device_error(e),
+                    Err(e) => connect_error(e),
                 });
             }
         };
@@ -557,6 +567,20 @@ impl Connection for MtpConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connection_timeout_suggests_mtp_detect() {
+        let timeout = connect_error(mtp_rs::Error::Timeout);
+        assert!(timeout.is::<NonRetryableError>());
+        let message = timeout.to_string();
+        assert!(message.contains("timed out") && message.contains("mtp-detect"));
+        assert!(!device_error(mtp_rs::Error::Timeout)
+            .to_string()
+            .contains("mtp-detect"));
+        assert!(!connect_error(mtp_rs::Error::ExclusiveAccess)
+            .to_string()
+            .contains("mtp-detect"));
+    }
 
     #[test]
     fn modification_time_uses_the_host_zone_only_if_the_device_omits_its_offset() {

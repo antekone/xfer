@@ -26,19 +26,28 @@ xfer supports Linux, macOS, and FreeBSD. Windows is not supported.
 
 ## Protocols
 
-xfer supports these backends:
+All six backends implement browsing (`cd`, `pwd`, `ls`), reads
+(`get`, `cat`, `du`, `mirror`), and writes
+(`put`, `mirror-upload`, `mkdir`, `mv`, and `rm` for files).
+The server or device must permit the operation. `mv` cannot move directories
+on any backend.
 
-| Protocol | URLs | Read operations | Writes |
-| --- | --- | --- | --- |
-| S3 and S3-compatible storage | `s3://`, `http://`, `https://` | browse, `ls`, `get`, `cat`, `mirror` | `put`, `mirror-upload`, `mkdir`, `rm`, `mv` |
-| AFC (iPhone) | `afc://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
-| MTP (Android, Linux and macOS) | `mtp://` | browse, `ls`, `get`, `cat`, `du`, `mirror` | `put`, `mirror-upload`, `mkdir`, `rm`, `mv` |
-| SFTP | `sftp://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
-| SMB | `smb://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
-| WebDAV | `http://`, `https://`, `dav://`, `davs://`, `webdav://`, `webdavs://` | browse, `ls`, `get`, `cat` | `put`, `mkdir`, `rm`, `mv` |
+| Protocol | URLs | `rm -r` | `df` | Other limits |
+| --- | --- | --- | --- | --- |
+| S3 and S3-compatible storage | `s3://`, `http://`, `https://` | Inside a bucket only | No | `mkdir` creates a directory marker, not a bucket. `mv` copies the object and then deletes the source; it is not atomic. |
+| AFC (iPhone) | `afc://` | Yes | Filesystem space, not app quota | `mv` stays within the media area or one app view. iOS controls access to app data. |
+| MTP (Android, Linux and macOS) | `mtp://` | Yes, not storage roots | Per storage volume | Uploads, renames, moves, and resume depend on device support. |
+| SFTP | `sftp://` | Yes | Requires `statvfs@openssh.com` | Replacing a file with `mv` requires the server's POSIX rename extension. |
+| SMB | `smb://` | Yes | Per share | `mv` cannot cross shares. |
+| WebDAV | `http://`, `https://`, `dav://`, `davs://`, `webdav://`, `webdavs://` | No | Available quota if the server reports it | File deletion requires a strong ETag and a server that enforces `If-Match`. |
+
+Use `df -h` to check available space before an upload. A space report does
+not guarantee permission to write or that an upload will fit.
 
 S3-compatible HTTP(S) bookmarks must specify `type = 's3'` (or a `bucket` or
 `accessKey` field), since ordinary HTTP(S) URLs otherwise select WebDAV.
+S3-compatible servers must support the conditional requests xfer uses
+for operations such as `rm` and `mv`.
 
 ## iPhone over USB
 
@@ -78,10 +87,6 @@ operation; do not modify the same destination concurrently from another app.
 On Linux, install and start usbmuxd and configure USB permissions. macOS and
 FreeBSD support depends on their usbmuxd service and has not yet been tested.
 
-Use `df` or `df -h` to check the available space before an upload. SFTP,
-SMB, AFC, and MTP can report storage capacity. WebDAV can report available
-quota if the server provides it. S3 has no standard free-space query.
-
 ## Android over USB
 
 Unlock the device and select **File transfer** in its USB settings. Run
@@ -117,7 +122,9 @@ shown in the error before you retry or remove these files.
 
 MTP does not require USB debugging or libmtp. On Linux, configure USB
 permissions if xfer cannot open the device. Close or unmount other apps'
-connections to the device before you open it in xfer.
+connections to the device before you open it in xfer. If `open` times out
+and `mtp-detect` is installed, run it in another terminal and wait for it to
+exit before you retry.
 
 ## Getting started
 
